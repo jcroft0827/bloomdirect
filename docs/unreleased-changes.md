@@ -9,7 +9,8 @@ Started December 17, 2026. This is the running release ledger for the current lo
 | 2026-12-16 | Prepare gated coupon redemption and validate checkout totals | 101 tests reported passed |
 | 2026-12-16 | Make coupon reservation and payment claims concurrency-safe | 116 tests including isolated Mongo reported passed; manual tests reported fine |
 | 2026-12-17 | Preserve unresolved payments and recover missing Stripe references | 128 tests reported passed; actual lost-reference Stripe scenario not independently verified |
-| 2026-12-17 | Persist and recover paid-order notification and POS dispatch | Patch prepared; 128 available scratch tests passed; local tsc, build, full tests and sandbox verification pending |
+| 2026-12-17 | Persist and recover paid-order notification and POS dispatch | 128 available scratch tests passed; Joe reported the previous checkpoint went well (individual 140-test output not supplied) |
+| 2026-12-17 | Add read-only admin commerce operations dashboard | 138 available scratch tests passed; local full suite/build and admin browser checks pending |
 
 ## Consolidated release notes
 
@@ -36,7 +37,13 @@ Started December 17, 2026. This is the running release ledger for the current lo
 - Recover pending tasks via the existing protected commerce recovery job, independent of checkout TTL; do not replay historical orders.
 - Atomically claim each delivery. Retain uncertain sends for review instead of duplicating an email or upload; require a persisted Resend reference to mark email accepted.
 - Skip automatic POS export if disabled/unconfigured, and avoid automatic duplicates if a prior manual/automatic attempt exists. Require upload evidence before marking completed.
-- Report new dispatch results, stale claims and total orders requiring review in the cron response. Operator-facing review UI and safe manual reconciliation remain future work.
+- Report new dispatch results, stale claims and total orders requiring review in the cron response. Operator-facing read-only review is added below; safe manual reconciliation remains future work.
+
+### Commerce operations
+- Add a read-only, administrator-only Commerce Operations page in the existing admin navigation, with a fresh role and tracked-session check.
+- Show payment attention, aged or review-state delivery tasks, expired/orphaned inventory reservations, and expired coupon holds, with bounded, paginated lists and full category counts.
+- Use explicit projections and safe references; omit customer details, credentials, recovery keys and provider error messages. Report load/auth-check failures without pretending zero issues.
+- Keep all recovery/financial actions and external provider calls out of the report. No automated or manual resend, payment mutation, inventory release, or publishing action is added.
 
 ## Draft deployment commit message (do not push yet)
 
@@ -56,6 +63,7 @@ Suggested body:
 - Preserve ambiguous payment holds and reconcile verified missing Stripe references
 - Retry unexpected webhook failures and prevent unresolved checkout TTL loss
 - Persist independent paid-order email and POS delivery tasks with safe recovery
+- Add admin-only read-only commerce exception monitoring
 - Expand regression and isolated Mongo concurrency coverage
 ```
 
@@ -63,7 +71,7 @@ If local checkpoints are committed separately, preserve them rather than creatin
 
 ## Before eventual release
 - Verify this patch locally, finish end-to-end Stripe recovery checks, and verify email/POS dispatch against designated development-only recipients and test POS mailbox.
-- Add order/operations visibility for unresolved delivery and payment review cases; establish safe manual reconciliation and recovery monitoring.
+- Verify the admin operations dashboard, establish safe manual reconciliation and recovery-job health monitoring, and review any real findings. The dashboard does not establish provider outcomes or cron availability.
 - Review accumulated source diff, indexes and deployment/rollback plan, including legacy unresolved checkout audit. Verify production-mode denials without connecting development to production.
 - Regression test GetBloomDirect network, authentication and existing florist flows; run a fresh full build and test suite.
 - Obtain explicit deployment approval. Keep publishing and live coupon redemption disabled during the hardening rollout; revisit launch only after operational readiness. Fiserv remains last.

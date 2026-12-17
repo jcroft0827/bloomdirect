@@ -20,6 +20,7 @@ import CouponModel from '../src/models/BloomWebsiteCoupon.ts';
 import AttemptModel from '../src/models/BloomWebsiteCheckoutAttempt.ts';
 import OrderModel from '../src/models/BloomWebsiteOrder.ts';
 import { buildQueueWrite, buildDispatchClaim, buildDispatchFinish, buildStaleDispatchWrite, STALE_DISPATCH_MS } from '../src/lib/bloom-websites/orders/postPaymentDispatchPolicy.ts';
+import { buildOperationPipeline, ATTENTION_AGE_MS } from '../src/lib/bloom-websites/operations/commerceOperationsPolicy.ts';
 import { captureCouponTerms, buildCouponReservationWrite, buildCouponEditFilter } from '../src/lib/bloom-websites/coupons/evaluateCoupon.ts';
 import { buildCheckoutPaymentClaim } from '../src/lib/bloom-websites/payments/buildCheckoutPaymentClaim.ts';
 import { buildRecoveredStripeReferenceWrite, legacyUnresolvedCheckoutFilter } from '../src/lib/bloom-websites/payments/paymentRecoveryPolicy.ts';
@@ -205,6 +206,52 @@ test('real MongoDB: capacity, coupon edits, retries, recovery and same-attempt p
       assert.deepEqual(saved.postPaymentDispatch.map(t=>t.state),['completed','pending','pending']);
       assert.equal((await Orders.updateOne(create.filter,create.update)).modifiedCount,0);
       assert.equal((await Orders.findById(legacyId).lean()).postPaymentDispatch,undefined);
+    });
+    await t.test('operations report finds scoped review records without changing scratch data',async()=>{
+      const names={payments:'ops_payments_'+token,delivery:'ops_delivery_'+token,inventory:'ops_inventory_'+token,coupons:'ops_coupons_'+token};
+      for(const name of Object.values(names)){await connection.db.createCollection(name);created.push(name);}
+      const payments=connection.db.collection(names.payments), delivery=connection.db.collection(names.delivery);
+      const inventory=connection.db.collection(names.inventory), coupons=connection.db.collection(names.coupons);
+      const now=new Date(), stale=new Date(now.getTime()-ATTENTION_AGE_MS-1000), future=new Date(now.getTime()+3600000);
+      const a=new Types.ObjectId(), b=new Types.ObjectId(), otherShop=new Types.ObjectId();
+      await payments.insertMany([
+        {_id:a,...scope,attemptId:'ops_missing',status:'payment_processing',createdAt:stale,payment:{providerPaymentId:'',paymentStartedAt:stale,recoveryKey:'never_return_this'}},
+        {_id:b,...scope,attemptId:'ops_fresh',status:'payment_processing',createdAt:now,payment:{providerPaymentId:'pi_TEST123',paymentStartedAt:now}},
+        {...scope,attemptId:'ops_paid',status:'payment_succeeded',createdAt:stale,payment:{providerPaymentId:'pi_PAID',paymentSucceededAt:stale}},
+        {...scope,attemptId:'ops_closed',status:'order_committed',createdAt:stale,payment:{providerPaymentId:'pi_CLOSED'}},
+        {shop:otherShop,website:scope.website,attemptId:'ops_wrong_owner',status:'order_committed'},
+      ]);
+      await delivery.insertMany([
+        {...scope,orderNumber:'ops_review',placedAt:stale,postPaymentDispatch:[{key:'tfpos',state:'review',changedAt:now,claimId:'never_return_this'}]},
+        {...scope,orderNumber:'ops_wait',placedAt:stale,postPaymentDispatch:[{key:'customer_email',state:'pending',changedAt:stale}]},
+        {...scope,orderNumber:'ops_fresh',placedAt:now,postPaymentDispatch:[{key:'florist_email',state:'running',changedAt:now}]},
+        {...scope,orderNumber:'ops_legacy',placedAt:stale},
+      ]);
+      await inventory.insertMany([
+        {...scope,attemptId:'ops_missing',checkoutAttempt:a,status:'active',reservedAt:stale,expiresAt:stale},
+        {...scope,attemptId:'ops_fresh',checkoutAttempt:b,status:'active',reservedAt:now,expiresAt:future},
+        {...scope,attemptId:'ops_orphan',checkoutAttempt:new Types.ObjectId(),status:'active',reservedAt:stale,expiresAt:future},
+        {...scope,attemptId:'ops_released',checkoutAttempt:new Types.ObjectId(),status:'released',reservedAt:stale,expiresAt:stale},
+      ]);
+      await coupons.insertOne({...scope,reservations:[
+        {attemptId:'ops_missing',expiresAt:stale,termsKey:'never_return_this'},
+        {attemptId:'ops_wrong_owner',expiresAt:stale},
+        {attemptId:'ops_fresh',expiresAt:future},
+      ]});
+      const collections={attempts:names.payments};
+      const result={};
+      for(const key of Object.keys(names)){
+        const [facet]=await connection.db.collection(names[key]).aggregate(buildOperationPipeline(key,now,collections,1)).toArray();
+        result[key]=facet;
+        assert.equal(facet.totals[0].count,2);
+        assert.equal(facet.rows.length,2);
+        assert.equal(JSON.stringify(facet).includes('never_return_this'),false);
+        assert.equal((await connection.db.collection(names[key]).aggregate(buildOperationPipeline(key,now,collections,null)).toArray())[0].count,2);
+      }
+      assert.equal(result.inventory.rows.find(row=>row.attemptId==='ops_orphan').linkedCheckout.length,0);
+      assert.equal(result.coupons.rows.find(row=>row.reservations.attemptId==='ops_wrong_owner').linkedCheckout.length,0);
+      assert.equal(await inventory.countDocuments({status:'active'}),3);
+      assert.equal((await delivery.findOne({orderNumber:'ops_review'})).postPaymentDispatch[0].state,'review');
     });
   } finally {
     try {

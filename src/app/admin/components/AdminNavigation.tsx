@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  Activity,
   Bell,
   Building2,
   ChevronLeft,
@@ -45,6 +46,11 @@ const navigationItems = [
     name: "Website Verification",
     href: "/admin/websites",
     icon: Globe2,
+  },
+  {
+    name: "Commerce Operations",
+    href: "/admin/commerce-operations",
+    icon: Activity,
   },
   {
     name: "Image Catalogue",
