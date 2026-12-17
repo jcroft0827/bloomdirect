@@ -17,10 +17,7 @@ import { getBloomPaymentProvider } from "./getBloomPaymentProvider";
 import { getBloomWebsiteMerchantReadiness } from "./getBloomWebsiteMerchantReadiness";
 import type { BloomPaymentProviderName } from "./types";
 import { matchesRecordedMerchant, matchesStripeRetrievedPayment, terminalCheckoutExpiry } from "./paymentRecoveryPolicy";
-import {
-  sendBloomWebsitePlacedNotifications,
-} from "@/lib/bloom-websites/orders/sendBloomWebsiteOrderNotifications";
-import { sendBloomWebsiteOrderToTfpos } from "@/lib/bloom-websites/pos/tfpos/sendBloomWebsiteOrderToTfpos";
+import { queueBloomWebsitePaidOrder, dispatchBloomWebsitePaidOrder } from "@/lib/bloom-websites/orders/dispatchBloomWebsitePaidOrder";
 
 export class BloomPaymentFinalizationError extends Error {
   code: string;
@@ -654,6 +651,10 @@ export async function finalizeBloomWebsitePayment({
 
   await commitBloomWebsiteInventory({ reservationId });
 
+  // Persist the independently claimable deliveries before the attempt becomes
+  // terminal. Even a crash before that terminal write cannot lose the queue.
+  await queueBloomWebsitePaidOrder(String(order._id), String(attempt._id));
+
   await BloomWebsiteCheckoutAttempt.updateOne(
     { _id: attempt._id },
     {
@@ -669,20 +670,10 @@ export async function finalizeBloomWebsitePayment({
     },
   );
 
-  await sendBloomWebsitePlacedNotifications(String(order._id)).catch(
-    (error) => {
-      console.error("BloomWebsite placed-order notifications failed:", error);
-    },
-  );
-
-  await sendBloomWebsiteOrderToTfpos({
-    orderId: String(order._id),
-    trigger: "automatic",
-  }).catch((error) => {
-    // POS delivery must never turn a successfully paid customer checkout into
-    // a storefront error. Failed transfers are persisted and visible on the
-    // order so the florist can resend them manually.
-    console.error("BloomWebsite automatic TFPOS export failed:", error);
+  await dispatchBloomWebsitePaidOrder(String(order._id)).catch((error) => {
+    // The order is already paid and committed. The protected recovery job
+    // will pick up any remaining pending work and flag interrupted claims.
+    console.error("BloomWebsite post-payment dispatch failed:", error);
   });
 
   return {

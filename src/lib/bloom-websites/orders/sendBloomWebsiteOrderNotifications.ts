@@ -132,27 +132,34 @@ async function recordEmail({
     if (result?.error) {
       throw new Error(result.error.message || "Resend could not send email.");
     }
+    if ((kind === "customer_order_confirmation" || kind === "florist_new_order") &&
+        !result?.data?.id) {
+      throw new Error("Resend did not return a confirmed email reference.");
+    }
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Unknown transactional email error";
 
     /*
-     * An explicit send failure is safe to retry later. Remove only the empty
-     * claim created above. If the process disappears after Resend accepts the
-     * email, the claim remains and prevents a duplicate confirmation.
+     * For paid-order placement, even a transport error could mean Resend
+     * accepted the request. Preserve the claim for reconciliation, rather
+     * than authorizing another confirmation. Other notification workflows
+     * retain their existing behavior.
      */
-    await BloomWebsiteOrder.updateOne(
-      { _id: order._id },
-      {
-        $pull: {
-          "communications.events": {
-            ...eventScope,
-            recipient,
-            resendId: "",
+    if (kind !== "customer_order_confirmation" && kind !== "florist_new_order") {
+      await BloomWebsiteOrder.updateOne(
+        { _id: order._id },
+        {
+          $pull: {
+            "communications.events": {
+              ...eventScope,
+              recipient,
+              resendId: "",
+            },
           },
         },
-      },
-    ).catch(() => null);
+      ).catch(() => null);
+    }
 
     await EmailEvent.create({
       shopId: order.shop,
@@ -215,9 +222,12 @@ async function recordEmail({
   return true;
 }
 
-export async function sendBloomWebsitePlacedNotifications(orderId: string) {
+export async function sendBloomWebsitePlacedNotifications(
+  orderId: string,
+  target: "customer" | "florist",
+) {
   const order = await BloomWebsiteOrder.findById(orderId);
-  if (!order) return;
+  if (!order || order.status === "canceled" || order.payment?.status !== "paid") return;
 
   const shop = await Shop.findById(order.shop)
     .select("businessName email contact.email")
@@ -346,7 +356,7 @@ export async function sendBloomWebsitePlacedNotifications(orderId: string) {
     })
     .join("");
 
-  await recordEmail({
+  if (target === "customer") return recordEmail({
     order,
     kind: "customer_order_confirmation",
     recipient: order.customer.email,
@@ -389,7 +399,7 @@ export async function sendBloomWebsitePlacedNotifications(orderId: string) {
 
   const floristEmail = shop.email || shop.contact?.email || "";
 
-  await recordEmail({
+  return recordEmail({
     order,
     kind: "florist_new_order",
     recipient: floristEmail,

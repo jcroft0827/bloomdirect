@@ -1011,6 +1011,19 @@ const bloomWebsiteOrderSchema = new Schema(
       index: true,
     },
 
+    // Explicitly queued after payment, tax, coupon and inventory commit.
+    // No default/backfill: historical orders must never be replayed.
+    postPaymentDispatch: {
+      type: [new Schema({
+        key: { type: String, enum: ["customer_email", "florist_email", "tfpos"], required: true },
+        state: { type: String, enum: ["pending", "running", "completed", "skipped", "review"], required: true },
+        claimId: { type: String, default: "" },
+        changedAt: { type: Date, required: true },
+        code: { type: String, default: "" },
+      }, { _id: false })],
+      default: undefined,
+    },
+
     // ===============================
     // CUSTOMER / RECIPIENT
     // ===============================
@@ -1284,6 +1297,11 @@ const bloomWebsiteOrderSchema = new Schema(
 // ===============================
 // INDEXES
 // ===============================
+
+bloomWebsiteOrderSchema.index({
+  "postPaymentDispatch.state": 1,
+  "postPaymentDispatch.changedAt": 1,
+});
 
 bloomWebsiteOrderSchema.index({
   shop: 1,

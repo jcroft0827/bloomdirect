@@ -1,3 +1,4 @@
+import { recoverBloomWebsitePaidOrderDispatches } from "@/lib/bloom-websites/orders/dispatchBloomWebsitePaidOrder";
 import { reconcileBloomWebsitePaymentAttempts } from "./reconcileBloomWebsitePaymentAttempts";
 import { recoverExpiredBloomWebsiteInventoryReservations } from "./recoverExpiredBloomWebsiteInventoryReservations";
 
@@ -43,6 +44,9 @@ export async function runBloomWebsiteCommerceRecovery({
     }
   }
 
+  // Bound external work separately; pending tasks do not require a surviving checkout.
+  const postPaymentDispatch = await recoverBloomWebsitePaidOrderDispatches();
+
   const paymentResults = passResults.flatMap(
     (pass) => pass.payments.results,
   );
@@ -55,6 +59,7 @@ export async function runBloomWebsiteCommerceRecovery({
     startedAt: startedAt.toISOString(),
     finishedAt: new Date().toISOString(),
     passes: passResults.length,
+    postPaymentDispatch,
     payments: {
       checked: paymentResults.length,
       completed: paymentResults.filter(

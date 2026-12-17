@@ -18,6 +18,8 @@ import { randomUUID } from 'node:crypto';
 import mongoose, { Types } from 'mongoose';
 import CouponModel from '../src/models/BloomWebsiteCoupon.ts';
 import AttemptModel from '../src/models/BloomWebsiteCheckoutAttempt.ts';
+import OrderModel from '../src/models/BloomWebsiteOrder.ts';
+import { buildQueueWrite, buildDispatchClaim, buildDispatchFinish, buildStaleDispatchWrite, STALE_DISPATCH_MS } from '../src/lib/bloom-websites/orders/postPaymentDispatchPolicy.ts';
 import { captureCouponTerms, buildCouponReservationWrite, buildCouponEditFilter } from '../src/lib/bloom-websites/coupons/evaluateCoupon.ts';
 import { buildCheckoutPaymentClaim } from '../src/lib/bloom-websites/payments/buildCheckoutPaymentClaim.ts';
 import { buildRecoveredStripeReferenceWrite, legacyUnresolvedCheckoutFilter } from '../src/lib/bloom-websites/payments/paymentRecoveryPolicy.ts';
@@ -39,6 +41,7 @@ test('real MongoDB: capacity, coupon edits, retries, recovery and same-attempt p
   const token = randomUUID().replace(/-/g,'');
   const couponCollection = `coupon_races_${token}`;
   const attemptCollection = `attempt_races_${token}`;
+  const orderCollection = `dispatch_races_${token}`;
   const connection = mongoose.createConnection(uri, {dbName:DATABASE, serverSelectionTimeoutMS:10000, autoIndex:false, autoCreate:false});
   const created = [];
   try {
@@ -46,7 +49,8 @@ test('real MongoDB: capacity, coupon edits, retries, recovery and same-attempt p
     assert.equal(connection.name,DATABASE);
     const Coupons=connection.model('CouponRace',CouponModel.schema,couponCollection);
     const Attempts=connection.model('AttemptRace',AttemptModel.schema,attemptCollection);
-    for (const name of [couponCollection,attemptCollection]) {
+    const Orders=connection.model('DispatchRace',OrderModel.schema,orderCollection);
+    for (const name of [couponCollection,attemptCollection,orderCollection]) {
       await connection.db.createCollection(name);
       created.push(name);
     }
@@ -176,6 +180,31 @@ test('real MongoDB: capacity, coupon edits, retries, recovery and same-attempt p
       assert.equal(saved.payment.providerPaymentId,results[0].modifiedCount===1?'pi_TEST123':'pi_OTHER');
       assert.equal(saved.expiresAt,null);
       assert.equal((await Attempts.updateOne({_id:attempt._id,...write.filter},write.update)).modifiedCount,0);
+    });
+    await t.test('paid-order dispatch queue and claims are atomic on the actual order model',async()=>{
+      const orderId=new Types.ObjectId(), legacyId=new Types.ObjectId(), attemptId=new Types.ObjectId();
+      const now=new Date();
+      // Minimal raw fixtures intentionally avoid creating real commerce orders.
+      await Orders.collection.insertMany([{_id:orderId,checkoutAttempt:attemptId},{_id:legacyId,checkoutAttempt:new Types.ObjectId()}]);
+      const create=buildQueueWrite(String(orderId),String(attemptId),now);
+      const queued=await Promise.all([Orders.updateOne(create.filter,create.update),Orders.updateOne(create.filter,create.update)]);
+      assert.equal(queued.filter(r=>r.modifiedCount===1).length,1);
+      const claim=token=>buildDispatchClaim(String(orderId),'customer_email',token,now);
+      const claims=await Promise.all(['a','b'].map(token=>{const w=claim(token);return Orders.updateOne(w.filter,w.update);}));
+      assert.equal(claims.filter(r=>r.modifiedCount===1).length,1);
+      const winner=claims[0].modifiedCount===1?'a':'b';
+      const stale=buildStaleDispatchWrite('customer_email',new Date(now.getTime()+STALE_DISPATCH_MS+1));
+      assert.equal((await Orders.updateMany(stale.filter,stale.update)).modifiedCount,1);
+      const replay=claim('replay');
+      assert.equal((await Orders.updateOne(replay.filter,replay.update)).modifiedCount,0);
+      const wrong=buildDispatchFinish(String(orderId),'customer_email','wrong',{state:'completed',code:'EMAIL_ACCEPTED'},now);
+      assert.equal((await Orders.updateOne(wrong.filter,wrong.update)).modifiedCount,0);
+      const finish=buildDispatchFinish(String(orderId),'customer_email',winner,{state:'completed',code:'EMAIL_ACCEPTED'},now);
+      assert.equal((await Orders.updateOne(finish.filter,finish.update)).modifiedCount,1);
+      const saved=await Orders.findById(orderId).lean();
+      assert.deepEqual(saved.postPaymentDispatch.map(t=>t.state),['completed','pending','pending']);
+      assert.equal((await Orders.updateOne(create.filter,create.update)).modifiedCount,0);
+      assert.equal((await Orders.findById(legacyId).lean()).postPaymentDispatch,undefined);
     });
   } finally {
     try {

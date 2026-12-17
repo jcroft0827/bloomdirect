@@ -109,9 +109,7 @@ async function claimExportAttempt({
   }
 
   const attempts = Array.isArray(current.attempts) ? current.attempts : [];
-  const automaticAttemptExists = attempts.some(
-    (attempt: any) => attempt?.trigger === "automatic",
-  );
+  const previousAttemptExists = attempts.length > 0;
 
   /*
    * A paid order gets one automatic TFPOS delivery attempt. Browser recovery,
@@ -120,10 +118,11 @@ async function claimExportAttempt({
    * Failed automatic transfers remain available through the explicit
    * manual/retry workflow that already exists in the order UI.
    */
-  if (trigger === "automatic" && automaticAttemptExists) {
+  if (trigger === "automatic" && previousAttemptExists) {
     return {
       skipped: true as const,
-      reason: "Automatic TFPOS export has already been attempted.",
+      reason: "A TFPOS export has already been attempted.",
+      reasonCode: "already_attempted" as const,
     };
   }
 
@@ -132,6 +131,7 @@ async function claimExportAttempt({
       return {
         skipped: true as const,
         reason: "Automatic TFPOS export is already in progress.",
+        reasonCode: "already_attempted" as const,
       };
     }
 
@@ -151,11 +151,7 @@ async function claimExportAttempt({
       status: { $ne: "processing" },
       ...(trigger === "automatic"
         ? {
-            attempts: {
-              $not: {
-                $elemMatch: { trigger: "automatic" },
-              },
-            },
+            "attempts.0": { $exists: false },
           }
         : {}),
     },
@@ -187,6 +183,7 @@ async function claimExportAttempt({
       return {
         skipped: true as const,
         reason: "Automatic TFPOS export has already been claimed.",
+        reasonCode: "already_attempted" as const,
       };
     }
 
@@ -305,6 +302,16 @@ export async function sendBloomWebsiteOrderToTfpos({
     );
   }
 
+  if (trigger === "automatic" && await BloomWebsitePosExport.exists({
+    order: order._id, "attempts.0": { $exists: true },
+  })) {
+    return {
+      skipped: true as const,
+      reason: "A TFPOS export has already been attempted.",
+      reasonCode: "already_attempted" as const,
+    };
+  }
+
   const integration = await loadTfposIntegrationWithSecrets({
     shopId: String(order.shop),
     websiteId: String(order.website),
@@ -315,6 +322,7 @@ export async function sendBloomWebsiteOrderToTfpos({
       return {
         skipped: true as const,
         reason: "The Floral POS integration has not been configured.",
+        reasonCode: "not_enabled" as const,
       };
     }
 
@@ -329,6 +337,7 @@ export async function sendBloomWebsiteOrderToTfpos({
     return {
       skipped: true as const,
       reason: "Automatic TFPOS export is disabled.",
+        reasonCode: "not_enabled" as const,
     };
   }
 
@@ -337,6 +346,7 @@ export async function sendBloomWebsiteOrderToTfpos({
       return {
         skipped: true as const,
         reason: "The Floral POS integration is disabled.",
+        reasonCode: "not_enabled" as const,
       };
     }
 
