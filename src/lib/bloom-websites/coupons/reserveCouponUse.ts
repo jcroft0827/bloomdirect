@@ -1,5 +1,6 @@
 import { isValidObjectId } from "mongoose";
 import BloomWebsiteCoupon from "@/models/BloomWebsiteCoupon";
+import { buildCouponReservationWrite, type CouponTerms } from "./evaluateCoupon";
 
 /**
  * One-document atomic reservation. Does NOT charge a card, count redemption,
@@ -10,7 +11,6 @@ import BloomWebsiteCoupon from "@/models/BloomWebsiteCoupon";
  */
 export type CouponReservationResult = "reserved" | "already_reserved" | "unavailable";
 
-const MAX_ACTIVE_HOLDS = 500;
 const ATTEMPT_ID = /^[a-zA-Z0-9:_-]{8,160}$/;
 
 export async function reserveCouponUse(input: {
@@ -19,6 +19,9 @@ export async function reserveCouponUse(input: {
   websiteId: string;
   attemptId: string;
   holdUntil: Date;
+  terms: CouponTerms;
+  merchandiseSubtotalCents: number;
+  expectedDiscountCents: number;
   now?: Date;
 }): Promise<CouponReservationResult> {
   const { couponId, shopId, websiteId, attemptId, holdUntil } = input;
@@ -31,42 +34,17 @@ export async function reserveCouponUse(input: {
     throw new Error("Invalid coupon reservation identity or hold expiration.");
   }
   const scope = { _id: couponId, shop: shopId, website: websiteId };
-  // Retried prepare calls must not consume another slot.
-  const existing = await BloomWebsiteCoupon.exists({
-    ...scope, "reservations.attemptId": attemptId,
-  });
-  if (existing) return "already_reserved";
-
-  // For limited coupons, capacity accounts for both committed redemptions and
-  // current reservations in the SAME atomic MongoDB update predicate.
-  const capacity = {
-    $expr: {
-      $and: [
-        { $lt: [{ $size: { $ifNull: ["$reservations", []] } }, MAX_ACTIVE_HOLDS] },
-        { $or: [
-          { $eq: ["$usageLimit", null] },
-          { $lt: [
-            { $add: ["$redemptionCount", { $size: { $ifNull: ["$reservations", []] } }] },
-            "$usageLimit",
-          ] },
-        ] },
-      ],
-    },
+  const write = buildCouponReservationWrite({ ...input, now });
+  if (!write) return "unavailable";
+  // The same attempt and exact evaluated terms may be retried without a
+  // second hold. A different set of terms is not an idempotent retry.
+  const matchingHold = {
+    ...scope, reservations: { $elemMatch: { attemptId, termsKey: write.termsKey } },
   };
-  const result = await BloomWebsiteCoupon.updateOne({
-    ...scope,
-    isActive: true,
-    redeemedAttemptIds: { $ne: attemptId },
-    "reservations.attemptId": { $ne: attemptId },
-    $and: [capacity],
-  }, {
-    $push: { reservations: { attemptId, expiresAt: holdUntil } },
-  });
+  if (await BloomWebsiteCoupon.exists(matchingHold)) return "already_reserved";
+  const result = await BloomWebsiteCoupon.updateOne({ ...scope, ...write.filter }, write.update);
   if (result.modifiedCount === 1) return "reserved";
-  // Resolve a concurrency race where another request reserved this attempt.
-  return (await BloomWebsiteCoupon.exists({
-    ...scope, "reservations.attemptId": attemptId,
-  })) ? "already_reserved" : "unavailable";
+  return (await BloomWebsiteCoupon.exists(matchingHold)) ? "already_reserved" : "unavailable";
 }
 
 /**

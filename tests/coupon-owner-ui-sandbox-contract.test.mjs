@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 const source = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 test("owner-only gate checks a development database and test Stripe secret", () => {
- const gate=source("src/lib/bloom-websites/coupons/authorizeCouponSandboxPreparation.ts");
+ const gate=source("src/lib/bloom-websites/payments/checkoutPaymentPolicy.ts");
  assert.match(gate,/NODE_ENV === "development"/);
  assert.match(gate,/sk_test_/);
  assert.match(gate,/databaseName === "BloomDirectDev"/);
@@ -20,9 +20,9 @@ test("owner-facing capability endpoint does not return secret token", () => {
  assert.match(status,/enabled: couponOwnerUiSandboxReady\(\)/);
  assert.doesNotMatch(status,/BLOOM_COUPON_SANDBOX_TOKEN/);
 });
-test("UI sends coupon only when test access is allowed and binds retry signature to coupon and tip", () => {
+test("UI sends coupon only when authorized coupon mode is available and binds retry signature to coupon and tip", () => {
  const checkout=source("src/components/websites/storefront/BloomWebsitePaymentCheckout.tsx");
- assert.match(checkout,/activeCouponPreview && couponTestEnabled \? \{ couponCode:/);
+ assert.match(checkout,/activeCouponPreview && couponsEnabled \? \{ couponCode:/);
  assert.match(checkout,/paymentAttemptSignature = .*activeCouponPreview\?\.code.*tipCents/);
  assert.match(checkout,/stored\?\.signature === paymentAttemptSignature/);
 });

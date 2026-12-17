@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import { canRedeemCheckoutCoupon, isDevelopmentCheckout, isLiveCouponRedemptionEnabled, resolveCheckoutPaymentMode } from "@/lib/bloom-websites/payments/checkoutPaymentPolicy";
+import { authorizeCouponSandboxPreparation, couponOwnerUiSandboxReady } from "@/lib/bloom-websites/coupons/authorizeCouponSandboxPreparation";
+import { isBloomWebsiteRequestHostMatch } from "@/lib/bloom-websites/storefront-hostname";
+import Shop from "@/models/Shop";
 import { authorizeBloomWebsiteStorefrontAccess } from "@/lib/bloom-websites/authorizeBloomWebsiteStorefrontAccess";
 import { checkBloomWebsiteRateLimit } from "@/lib/bloom-websites/checkBloomWebsiteRateLimit";
 import { evaluateCoupon, normalizeCouponCode } from "@/lib/bloom-websites/coupons/evaluateCoupon";
@@ -8,6 +12,8 @@ import BloomWebsite from "@/models/BloomWebsite";
 import BloomWebsiteCoupon from "@/models/BloomWebsiteCoupon";
 
 export async function POST(request: Request, { params }: { params: Promise<{ previewSlug: string }> }) {
+  // Fail closed before database access when the feature is unavailable.
+  if (!isDevelopmentCheckout() && !isLiveCouponRedemptionEnabled()) return NextResponse.json({ error: "Not found." }, { status: 404, headers: { "Cache-Control": "no-store" } });
   const { previewSlug } = await params;
   const slug = previewSlug.trim().toLowerCase();
   if (!slug) return NextResponse.json({ error: "Storefront not found." }, { status: 404 });
@@ -32,11 +38,27 @@ export async function POST(request: Request, { params }: { params: Promise<{ pre
   try {
     await connectToDB();
     const website = await BloomWebsite.findOne({ previewSlug: slug })
-      .select("_id shop status customDomain domainVerified")
-      .lean<{ _id: unknown; shop: unknown; status?: "preview" | "live" | "paused"; customDomain?: string; domainVerified?: boolean }>();
+      .select("_id shop status customDomain domainVerified paymentSettings.provider")
+      .lean<{ _id: unknown; shop: unknown; status?: "preview" | "live" | "paused"; customDomain?: string; domainVerified?: boolean; paymentSettings?: { provider?: string } }>();
     if (!website) return NextResponse.json({ error: "Storefront not found." }, { status: 404 });
     const access = await authorizeBloomWebsiteStorefrontAccess(request, website);
     if (!access.allowed) return access.response;
+    const provider = website.paymentSettings?.provider === "fiserv" ? "fiserv" : "stripe";
+    const sandboxAuthorized = (access.mode === "owner_preview" && couponOwnerUiSandboxReady()) ||
+      authorizeCouponSandboxPreparation({
+        token: request.headers.get("x-bloom-coupon-sandbox-token") ?? "",
+        paymentProvider: provider,
+      });
+    const paymentMode = resolveCheckoutPaymentMode({
+      provider,
+      status: website.status,
+      domainVerified: website.domainVerified,
+      hostMatches: isBloomWebsiteRequestHostMatch(request.headers, website.customDomain),
+      sandboxAuthorized,
+    });
+    if (!canRedeemCheckoutCoupon(paymentMode)) return NextResponse.json({ error: "Not found." }, { status: 404, headers: { "Cache-Control": "no-store" } });
+    if (!(await Shop.exists({ _id: website.shop, isSuspended: { $ne: true } })))
+      return NextResponse.json({ error: "Storefront not found." }, { status: 404 });
     const rate = await checkBloomWebsiteRateLimit({ request, scope: "storefront-coupon-preview", subject: slug, limit: 15 });
     if (!rate.allowed) return NextResponse.json({ error: "Too many coupon checks. Try again shortly." }, { status: 429, headers: { "Retry-After": String(rate.retryAfterSeconds) } });
     const cart = await validateBloomWebsiteCart({ previewSlug: slug, items, requestedDate: typeof input.requestedDate === "string" ? input.requestedDate : undefined });

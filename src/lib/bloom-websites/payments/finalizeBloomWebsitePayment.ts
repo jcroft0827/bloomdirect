@@ -16,6 +16,7 @@ import type { BloomTaxCalculationResult } from "@/lib/bloom-websites/tax/types";
 import { getBloomPaymentProvider } from "./getBloomPaymentProvider";
 import { getBloomWebsiteMerchantReadiness } from "./getBloomWebsiteMerchantReadiness";
 import type { BloomPaymentProviderName } from "./types";
+import { matchesRecordedMerchant, matchesStripeRetrievedPayment, terminalCheckoutExpiry } from "./paymentRecoveryPolicy";
 import {
   sendBloomWebsitePlacedNotifications,
 } from "@/lib/bloom-websites/orders/sendBloomWebsiteOrderNotifications";
@@ -402,7 +403,7 @@ export async function finalizeBloomWebsitePayment({
     requireReady: false,
   });
 
-  if (!readiness.connection || readiness.provider !== provider) {
+  if (!readiness.connection || readiness.provider !== provider || !matchesRecordedMerchant(attempt.payment, readiness.connection)) {
     throw new BloomPaymentFinalizationError(
       "PAYMENT_MERCHANT_MISMATCH",
       "Bloom can no longer locate the merchant connection that owns this payment.",
@@ -419,8 +420,10 @@ export async function finalizeBloomWebsitePayment({
   const expectedAmount = integer(attempt.tax?.finalTotalCents);
 
   if (
-    verifiedPayment.amountCents !== null &&
-    expectedAmount !== verifiedPayment.amountCents
+    (provider === "stripe" && !matchesStripeRetrievedPayment({
+      providerPaymentId, amountCents: expectedAmount, mode: attempt.payment?.mode,
+    }, verifiedPayment)) ||
+    (verifiedPayment.amountCents !== null && expectedAmount !== verifiedPayment.amountCents)
   ) {
     throw new BloomPaymentFinalizationError(
       "PAYMENT_AMOUNT_MISMATCH",
@@ -490,6 +493,7 @@ export async function finalizeBloomWebsitePayment({
         {
           $set: {
             status: "failed",
+            expiresAt: terminalCheckoutExpiry(),
             "payment.providerStatus": verifiedPayment.status,
             "lastError.code": terminalCode,
             "lastError.message":
@@ -516,7 +520,7 @@ export async function finalizeBloomWebsitePayment({
      * so keep the reservation alive until its normal reservation expiry.
      */
     await BloomWebsiteCheckoutAttempt.updateOne(
-      { _id: attempt._id },
+      { _id: attempt._id, status: "payment_processing" },
       {
         $set: {
           "payment.providerStatus": verifiedPayment.status,
@@ -655,6 +659,7 @@ export async function finalizeBloomWebsitePayment({
     {
       $set: {
         status: "order_committed",
+        expiresAt: terminalCheckoutExpiry(),
         order: order._id,
         orderNumber: order.orderNumber,
         "lastError.code": "",

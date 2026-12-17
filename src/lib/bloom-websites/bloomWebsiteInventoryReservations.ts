@@ -439,6 +439,7 @@ export async function reserveBloomWebsiteInventory({
         {
           $set: {
             "inventory.status": "reserved",
+            expiresAt: null,
             "inventory.reservation": reservation._id,
             "inventory.reservedAt": now,
             "inventory.committedAt": null,
@@ -629,43 +630,4 @@ export async function commitBloomWebsiteInventory({
   } finally {
     await session.endSession();
   }
-}
-
-export async function releaseExpiredBloomWebsiteInventoryReservations({
-  limit = 25,
-}: {
-  limit?: number;
-} = {}) {
-  await connectToDB();
-
-  const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
-
-  const expired = (await BloomWebsiteInventoryReservation.find({
-    status: "active",
-    expiresAt: {
-      $lte: new Date(),
-    },
-  })
-    .sort({ expiresAt: 1 })
-    .limit(safeLimit)
-    .select("_id")
-    .lean()) as Array<{ _id: unknown }>;
-
-  let releasedCount = 0;
-
-  for (const reservation of expired) {
-    const result = await releaseBloomWebsiteInventory({
-      reservationId: objectIdString(reservation._id),
-      reason: "Checkout inventory reservation expired before completion.",
-    });
-
-    if (result.released) {
-      releasedCount += 1;
-    }
-  }
-
-  return {
-    checkedCount: expired.length,
-    releasedCount,
-  };
 }

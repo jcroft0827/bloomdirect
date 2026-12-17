@@ -40,6 +40,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 type BloomWebsitePaymentCheckoutProps = {
   previewSlug: string;
   basePath?: string;
+  liveCouponsEnabled?: boolean;
 };
 
 type DeliveryApiSuccess = {
@@ -124,6 +125,7 @@ type PickupApiFailure = {
 
 type PaymentTotals = {
   subtotalCents: number;
+  coupon?: { code: string; discountCents: number } | null;
   fulfillmentFeeCents: number;
   taxAmountCents: number;
   tipCents: number;
@@ -192,6 +194,7 @@ function wait(ms: number) {
 export default function BloomWebsitePaymentCheckout({
   previewSlug,
   basePath,
+  liveCouponsEnabled = false,
 }: BloomWebsitePaymentCheckoutProps) {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -254,6 +257,7 @@ export default function BloomWebsitePaymentCheckout({
   const [couponLoading, setCouponLoading] = useState(false);
   const [couponError, setCouponError] = useState<string | null>(null);
   const [couponTestEnabled, setCouponTestEnabled] = useState(false);
+  const couponsEnabled = liveCouponsEnabled || couponTestEnabled;
   const [couponTestChecks, setCouponTestChecks] = useState<Record<string, boolean> | null>(null);
 
 
@@ -283,6 +287,7 @@ export default function BloomWebsitePaymentCheckout({
   }, [previewSlug]);
 
   useEffect(() => {
+    if (process.env.NODE_ENV !== "development") return;
     let cancelled = false;
     fetch(`/api/websites/storefront/${encodeURIComponent(previewSlug)}/checkout/coupon-test-status`, { cache: "no-store" })
       .then((response) => response.ok ? response.json() : { enabled: false })
@@ -391,7 +396,7 @@ export default function BloomWebsitePaymentCheckout({
   const paymentAttemptSignature = `${checkoutSignature}::${activeCouponPreview?.code ?? ""}::${tipCents}`;
 
   async function previewCoupon() {
-    if (couponLoading || preparedPayment) return;
+    if (!couponsEnabled || couponLoading || preparedPayment || isPreparingPayment) return;
     const code = couponInput.trim().toUpperCase();
     if (!code) { setCouponError("Enter a coupon code."); return; }
     setCouponLoading(true);
@@ -733,8 +738,9 @@ export default function BloomWebsitePaymentCheckout({
   }
 
   async function preparePayment() {
-    if (activeCouponPreview && !couponTestEnabled) {
-      setPaymentError("Discounted payments are available only to the signed-in florist in an isolated Stripe test environment. Remove this coupon to continue without a discount.");
+    if (couponLoading || isPreparingPayment) return;
+    if (activeCouponPreview && !couponsEnabled) {
+      setPaymentError("Coupons are not available for this checkout. Remove the coupon to continue.");
       return;
     }
     const purchaserError = validatePurchaser();
@@ -877,7 +883,7 @@ export default function BloomWebsitePaymentCheckout({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             attemptId,
-            ...(activeCouponPreview && couponTestEnabled ? { couponCode: activeCouponPreview.code } : {}),
+            ...(activeCouponPreview && couponsEnabled ? { couponCode: activeCouponPreview.code } : {}),
             ...checkoutPayload,
             tipCents,
           }),
@@ -889,9 +895,16 @@ export default function BloomWebsitePaymentCheckout({
       if (!prepareResponse.ok || prepared?.ready !== true) {
         if (
           prepared?.code === "CHECKOUT_FINGERPRINT_MISMATCH" ||
-          prepared?.code === "CHECKOUT_ATTEMPT_FAILED"
+          prepared?.code === "CHECKOUT_ATTEMPT_FAILED" ||
+          prepared?.code === "COUPON_CAPACITY_UNAVAILABLE"
         ) {
           clearStoredAttempt();
+        }
+        if (prepared?.code === "COUPON_CAPACITY_UNAVAILABLE") {
+          // The server closed this attempt before contacting the processor.
+          // Clear the stale preview, but never automatically create a new payment.
+          setCouponPreview(null);
+          setCouponError("This coupon changed or is no longer available. Review your updated total before continuing.");
         }
 
         throw new Error(
@@ -1154,6 +1167,7 @@ export default function BloomWebsitePaymentCheckout({
   }
 
   const displayTotals = preparedPayment?.totals;
+  const displayedCoupon = displayTotals ? displayTotals.coupon : activeCouponPreview;
   const formLocked = preparedPayment !== null;
 
   return (
@@ -1417,7 +1431,7 @@ export default function BloomWebsitePaymentCheckout({
               </section>
             )}
 
-            {activeCouponPreview && !couponTestEnabled && (
+            {activeCouponPreview && !couponsEnabled && (
               <p role="alert" className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-900">
                 Coupon redemption is not available for this checkout. Remove the coupon above to continue with payment without a discount.
               </p>
@@ -1426,7 +1440,7 @@ export default function BloomWebsitePaymentCheckout({
               <button
                 type="button"
                 onClick={preparePayment}
-                disabled={isPreparingPayment || isRevalidating || (!!activeCouponPreview && !couponTestEnabled) || !tipSettings || tipSettingsError || (tipSettings.enabled && tipChoice === "custom" && !customTipValid)}
+                disabled={isPreparingPayment || isRevalidating || couponLoading || (!!activeCouponPreview && !couponsEnabled) || !tipSettings || tipSettingsError || (tipSettings.enabled && tipChoice === "custom" && !customTipValid)}
                 className="flex w-full items-center justify-center gap-2 rounded-full px-6 py-4 text-sm font-black text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                 style={{ backgroundColor: "var(--bloom-primary)" }}
               >
@@ -1597,7 +1611,7 @@ export default function BloomWebsitePaymentCheckout({
                 </div>
               )}
 
-              {!formLocked && (
+              {(liveCouponsEnabled || process.env.NODE_ENV === "development") && !formLocked && (
                 <section className="border-t border-gray-100 px-5 py-5 sm:px-6" aria-label="Coupon code">
                   <div className="flex items-center gap-2 text-sm font-black text-gray-950">
                     <Tag size={16} /> Have a promo code?
@@ -1608,22 +1622,22 @@ export default function BloomWebsitePaymentCheckout({
                         <p className="flex items-center gap-2 text-sm font-black text-green-900"><CheckCircle2 size={16} /> {activeCouponPreview.code}</p>
                         <p className="mt-1 text-xs text-green-800">Eligible for {formatMoneyFromCents(activeCouponPreview.discountCents)} off merchandise.</p>
                       </div>
-                      <button type="button" onClick={removeCoupon} disabled={formLocked} className="text-xs font-black text-green-900 underline underline-offset-2">Remove</button>
+                      <button type="button" onClick={removeCoupon} disabled={formLocked || isPreparingPayment} className="text-xs font-black text-green-900 underline underline-offset-2">Remove</button>
                     </div>
                   ) : (
                     <form onSubmit={(event) => { event.preventDefault(); void previewCoupon(); }} className="mt-3 flex gap-2">
                       <input aria-label="Promo code" autoComplete="off" maxLength={32} value={couponInput}
-                        disabled={formLocked} onChange={(event) => { setCouponInput(event.target.value.toUpperCase()); setCouponError(null); }}
+                        disabled={formLocked || isPreparingPayment || couponLoading} onChange={(event) => { setCouponInput(event.target.value.toUpperCase()); setCouponError(null); }}
                         placeholder="WELCOME10" className="min-w-0 flex-1 rounded-xl border border-gray-200 px-3 py-3 text-sm font-semibold uppercase outline-none focus:border-gray-500" />
-                      <button type="submit" disabled={formLocked || couponLoading || !couponInput.trim()} className="rounded-xl bg-gray-950 px-4 py-3 text-sm font-black text-white disabled:opacity-50">
+                      <button type="submit" disabled={!couponsEnabled || formLocked || isPreparingPayment || couponLoading || !couponInput.trim()} className="rounded-xl bg-gray-950 px-4 py-3 text-sm font-black text-white disabled:opacity-50">
                         {couponLoading ? "Checking…" : "Apply"}
                       </button>
                     </form>
                   )}
                   {couponError && <p role="alert" className="mt-2 text-xs font-semibold text-red-700">{couponError}</p>}
-                  {activeCouponPreview && !couponTestEnabled && (
+                  {process.env.NODE_ENV === "development" && !couponTestEnabled && (
                     <div className="mt-2 space-y-2 text-xs leading-5 text-amber-800">
-                      <p>Coupon preview only: discounted payment testing is not enabled. Remove the coupon to continue without a discount.</p>
+                      <p>Discounted payment testing is not enabled for this development checkout.</p>
                       {couponTestChecks && (
                         <div className="rounded-xl border border-amber-200 bg-amber-50 p-3" role="status">
                           <p className="font-bold">Development checkout checks (no credentials displayed):</p>
@@ -1638,7 +1652,7 @@ export default function BloomWebsitePaymentCheckout({
                       {!couponTestChecks && <p>The test configuration could not be verified for this storefront session. Make sure you're signed in to the website owner's dashboard.</p>}
                     </div>
                   )}
-                  {activeCouponPreview && couponTestEnabled && <p className="mt-2 text-xs leading-5 text-green-800">Test mode: the discount will be revalidated when preparing payment.</p>}
+                  {process.env.NODE_ENV === "development" && activeCouponPreview && couponTestEnabled && <p className="mt-2 text-xs leading-5 text-green-800">Test mode: the discount will be revalidated when preparing payment.</p>}
                 </section>
               )}
 
@@ -1656,10 +1670,10 @@ export default function BloomWebsitePaymentCheckout({
                     </span>
                   </div>
 
-                  {activeCouponPreview && (
+                  {displayedCoupon && (
                     <div className="flex justify-between gap-4 text-green-800">
-                      <span className="font-semibold">{displayTotals ? "Coupon" : "Coupon preview"} ({activeCouponPreview.code})</span>
-                      <span className="font-black">−{formatMoneyFromCents(activeCouponPreview.discountCents)}</span>
+                      <span className="font-semibold">{displayTotals ? "Coupon" : "Coupon preview"} ({displayedCoupon.code})</span>
+                      <span className="font-black">−{formatMoneyFromCents(displayedCoupon.discountCents)}</span>
                     </div>
                   )}
                   <div className="flex justify-between gap-4">

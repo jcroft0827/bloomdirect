@@ -8,6 +8,7 @@ import {
 import { getBloomPaymentProvider } from "./getBloomPaymentProvider";
 import { getBloomWebsiteMerchantReadiness } from "./getBloomWebsiteMerchantReadiness";
 import type { BloomPaymentProviderName } from "./types";
+import { matchesRecordedMerchant, matchesStripeRetrievedPayment } from "./paymentRecoveryPolicy";
 
 function clean(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
@@ -100,7 +101,7 @@ export async function recoverBloomWebsiteClientPaymentFailure({
     requireReady: false,
   });
 
-  if (!readiness.connection || readiness.provider !== provider) {
+  if (!readiness.connection || readiness.provider !== provider || !matchesRecordedMerchant(attempt.payment, readiness.connection)) {
     throw new BloomPaymentFinalizationError(
       "PAYMENT_MERCHANT_MISMATCH",
       "Bloom can no longer locate the merchant connection that owns this payment.",
@@ -113,6 +114,13 @@ export async function recoverBloomWebsiteClientPaymentFailure({
     providerPaymentId,
     merchant: readiness.connection,
   });
+
+  if (provider === "stripe" && !matchesStripeRetrievedPayment({
+    providerPaymentId, amountCents: attempt.payment?.amountCents, mode: attempt.payment?.mode,
+  }, payment)) {
+    throw new BloomPaymentFinalizationError("PAYMENT_IDENTITY_MISMATCH",
+      "Payment requires reconciliation before the checkout can be reset.", { retryable: true });
+  }
 
   if (
     payment.status === "succeeded" ||

@@ -498,39 +498,8 @@ export async function calculateBloomWebsiteCheckoutTax({
     calculation.taxAmountCents +
     tipCents;
 
-  const updatedAttempt = await BloomWebsiteCheckoutAttempt.findOneAndUpdate(
-    {
-      _id: attempt._id,
-      status: "validated",
-    },
-    {
-      $set: {
-        "tax.status": "calculated",
-        "tax.provider": calculation.provider,
-        "tax.providerCalculationId": calculation.providerCalculationId,
-        "tax.calculationSnapshot": calculation,
-        "tax.inputFingerprint": inputFingerprint,
-        "tax.taxableSubtotalCents": calculation.taxableSubtotalCents,
-        "tax.taxAmountCents": calculation.taxAmountCents,
-        "tax.finalTotalCents": finalTotalCents,
-        "tax.calculatedAt": new Date(),
-        "tip.amountCents": tipCents,
-        "lastError.code": "",
-        "lastError.message": "",
-        "lastError.occurredAt": null,
-      },
-    },
-    { new: true },
-  );
-
-  if (!updatedAttempt) {
-    throw new BloomWebsiteCheckoutTaxError(
-      "CHECKOUT_ATTEMPT_CHANGED",
-      "Checkout changed while tax was being calculated. Please try again.",
-      409,
-    );
-  }
-
+  // Calculation is read-only. The winning payment claim persists this result
+  // with the coupon, checkout snapshot and payment amount in ONE atomic write.
   return {
     calculation,
     inputFingerprint,

@@ -38,7 +38,7 @@ export async function runBloomWebsiteCommerceRecovery({
       inventory,
     });
 
-    if (payments.checked === 0 && inventory.checked === 0) {
+    if (payments.checked === 0 && payments.missingReferences.checked === 0 && inventory.checked === 0) {
       break;
     }
   }
@@ -64,6 +64,10 @@ export async function runBloomWebsiteCommerceRecovery({
         (result) => result.retryable === true,
       ).length,
     },
+    missingReferences: {
+      checked: passResults.reduce((sum, pass) => sum + pass.payments.missingReferences.checked, 0),
+      recovered: passResults.reduce((sum, pass) => sum + pass.payments.missingReferences.recovered, 0),
+    },
     inventory: {
       checked: inventoryResults.length,
       released: inventoryResults.filter((result) =>
@@ -75,6 +79,7 @@ export async function runBloomWebsiteCommerceRecovery({
       extendedProcessingPayments: inventoryResults.filter(
         (result) => result.action === "extended_processing_payment",
       ).length,
+      heldForReview: inventoryResults.filter(result => result.action === "held_for_payment_review" || result.action === "held_orphan_for_review").length,
       errors: inventoryResults.filter(
         (result) => result.action === "error",
       ).length,

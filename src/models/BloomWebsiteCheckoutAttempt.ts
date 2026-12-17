@@ -216,6 +216,12 @@ const bloomWebsiteCheckoutAttemptSchema = new Schema(
         default: "",
       },
       merchantConnectionId: optionalString,
+      // Freeze the connected account and environment used for creation.
+      // Blank values identify legacy attempts; never infer them for recovery.
+      providerAccountId: optionalString,
+      mode: { type: String, enum: ["", "sandbox", "live"], default: "" },
+      recoveryKey: optionalString,
+      lastReferenceRecoveryAt: { type: Date, default: null },
       providerPaymentId: optionalString,
       providerStatus: {
         type: String,
@@ -307,13 +313,13 @@ const bloomWebsiteCheckoutAttemptSchema = new Schema(
 
     /*
      * Checkout-attempt rows are recovery infrastructure, not
-     * permanent business records. Seven days gives Bloom time
-     * to reconcile ambiguous provider responses while keeping
-     * the collection bounded.
+     * permanent business records. Unresolved payments and reserved
+     * inventory have NO TTL date. A seven-day retention date is restored
+     * only once an attempt is safely closed or order committed.
      */
     expiresAt: {
       type: Date,
-      required: true,
+      required: false,
       default: () => new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
     },
   },

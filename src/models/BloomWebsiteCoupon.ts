@@ -23,6 +23,8 @@ const couponSchema = new Schema({
       _id: false,
       attemptId: { type: String, required: true, trim: true },
       expiresAt: { type: Date, required: true },
+      // Older holds remain recoverable; new reservations bind evaluated terms.
+      termsKey: { type: String, default: "", maxlength: 64 },
     }],
     default: [],
   },

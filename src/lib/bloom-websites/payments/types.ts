@@ -51,6 +51,8 @@ export type BloomRetrievePaymentResult = {
   status: BloomPaymentStatus;
   amountCents: number | null;
   currency: string;
+  receivedAmountCents?: number;
+  livemode?: boolean;
   clientSecret?: string;
 };
 

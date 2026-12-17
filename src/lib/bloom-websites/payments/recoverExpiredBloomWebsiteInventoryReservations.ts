@@ -13,6 +13,7 @@ import { finalizeBloomWebsitePayment } from "./finalizeBloomWebsitePayment";
 import { getBloomPaymentProvider } from "./getBloomPaymentProvider";
 import { getBloomWebsiteMerchantReadiness } from "./getBloomWebsiteMerchantReadiness";
 import type { BloomPaymentProviderName } from "./types";
+import { isProvenPreProviderClose, matchesRecordedMerchant, matchesStripeRetrievedPayment, terminalCheckoutExpiry } from "./paymentRecoveryPolicy";
 
 const PROCESSING_EXTENSION_MINUTES = 15;
 
@@ -70,15 +71,16 @@ export async function recoverExpiredBloomWebsiteInventoryReservations({
       .lean<any>();
 
     if (!attempt) {
-      const released = await releaseBloomWebsiteInventory({
-        reservationId,
-        reason:
-          "Expired inventory reservation no longer had a checkout attempt.",
-      });
-
+      // The old TTL could remove an attempt whose processor outcome was still
+      // unknown. An orphan is not proof of no payment. Keep it for review.
+      await BloomWebsiteInventoryReservation.updateOne(
+        { _id: reservation._id, status: "active" },
+        { $set: { expiresAt: processingExtensionFromNow() } },
+      );
       results.push({
         attemptId: reservation.attemptId || "",
-        action: released.released ? "released_orphan" : "no_change",
+        action: "held_orphan_for_review",
+        code: "CHECKOUT_RECOVERY_RECORD_MISSING",
       });
       continue;
     }
@@ -155,7 +157,7 @@ export async function recoverExpiredBloomWebsiteInventoryReservations({
           requireReady: false,
         });
 
-        if (!readiness.connection) {
+        if (!readiness.connection || !matchesRecordedMerchant(attempt.payment, readiness.connection)) {
           results.push({
             attemptId: attempt.attemptId,
             action: "error",
@@ -169,6 +171,13 @@ export async function recoverExpiredBloomWebsiteInventoryReservations({
           providerPaymentId,
           merchant: readiness.connection,
         });
+
+        if (provider === "stripe" && !matchesStripeRetrievedPayment({
+          providerPaymentId, amountCents: attempt.payment?.amountCents, mode: attempt.payment?.mode,
+        }, payment)) {
+          results.push({ attemptId: attempt.attemptId, action: "held_for_payment_review", code: "PAYMENT_IDENTITY_MISMATCH" });
+          continue;
+        }
 
         if (
           payment.status === "succeeded" ||
@@ -295,7 +304,8 @@ export async function recoverExpiredBloomWebsiteInventoryReservations({
      * Only created/validated checkouts have not entered the payment-creation
      * stage, so their expired reservations can be safely released.
      */
-    if (attempt.status !== "created" && attempt.status !== "validated") {
+    const provenClosed = isProvenPreProviderClose(attempt);
+    if (!provenClosed && attempt.status !== "created" && attempt.status !== "validated") {
       const extendedTo = processingExtensionFromNow();
       await BloomWebsiteInventoryReservation.updateOne(
         { _id: reservation._id, status: "active" },
@@ -309,30 +319,46 @@ export async function recoverExpiredBloomWebsiteInventoryReservations({
       continue;
     }
 
-    // Close the attempt FIRST with a conditional update. Payment preparation
-    // may have claimed it after the read above; never release its inventory
-    // or coupon if that race was won by payment preparation.
-    const closed = await BloomWebsiteCheckoutAttempt.updateOne(
-      { _id: attempt._id, status: { $in: ["created", "validated"] } },
-      {
-        $set: {
-          status: "failed",
+    // Close FIRST. If previous cleanup crashed after a proven pre-provider
+    // closure, the same safe cleanup can run again.
+    if (!provenClosed) {
+      const closed = await BloomWebsiteCheckoutAttempt.updateOne(
+        { _id: attempt._id, status: { $in: ["created", "validated"] },
+          "payment.providerPaymentId": { $in: ["", null] },
+          "payment.idempotencyKey": { $in: ["", null] } },
+        { $set: {
+          status: "failed", expiresAt: null,
           "lastError.code": "CHECKOUT_EXPIRED",
           "lastError.message": "Checkout expired before payment completed.",
           "lastError.occurredAt": new Date(),
-        },
-      },
-    );
-    if (closed.modifiedCount !== 1) {
-      await BloomWebsiteInventoryReservation.updateOne(
-        { _id: reservation._id, status: "active" },
-        { $set: { expiresAt: processingExtensionFromNow() } },
+        } },
       );
-      results.push({
-        attemptId: attempt.attemptId,
-        action: "held_for_payment_review",
-        code: "CHECKOUT_EXPIRY_RACE_RECHECK_REQUIRED",
-      });
+      if (closed.modifiedCount !== 1) {
+        await BloomWebsiteInventoryReservation.updateOne(
+          { _id: reservation._id, status: "active" },
+          { $set: { expiresAt: processingExtensionFromNow() } },
+        );
+        results.push({
+          attemptId: attempt.attemptId, action: "held_for_payment_review",
+          code: "CHECKOUT_EXPIRY_RACE_RECHECK_REQUIRED",
+        });
+        continue;
+      }
+    }
+
+    // Before releasing inventory (which removes it from the recovery queue),
+    // release the coupon. The durable pre-provider closure remains retryable.
+    try {
+      if (attempt.couponSnapshot?.couponId) {
+        await releaseCouponUse({
+          couponId: String(attempt.couponSnapshot.couponId),
+          shopId: id(attempt.shop),
+          websiteId: id(attempt.website),
+          attemptId: attempt.attemptId,
+        });
+      }
+    } catch {
+      results.push({ attemptId: attempt.attemptId, action: "error", code: "COUPON_EXPIRED_CHECKOUT_RELEASE_FAILED" });
       continue;
     }
 
@@ -341,26 +367,12 @@ export async function recoverExpiredBloomWebsiteInventoryReservations({
       reason: "Checkout expired before payment preparation started.",
     });
 
-    // A created/validated checkout never entered the payment-provider call.
-    // Release any coupon hold only once the inventory has been released and
-    // the attempt has been durably closed (or was already failed).
-    if (released.released && attempt.couponSnapshot?.couponId) {
-      try {
-          await releaseCouponUse({
-            couponId: String(attempt.couponSnapshot.couponId),
-            shopId: id(attempt.shop),
-            websiteId: id(attempt.website),
-            attemptId: attempt.attemptId,
-          });
-      } catch (error: any) {
-        results.push({
-          attemptId: attempt.attemptId,
-          action: "error",
-          code: "COUPON_EXPIRED_CHECKOUT_RELEASE_FAILED",
-        });
-        continue;
-      }
-    }
+    await BloomWebsiteCheckoutAttempt.updateOne(
+      { _id: attempt._id, status: "failed",
+        "lastError.code": { $in: ["CHECKOUT_EXPIRED", "PAYMENT_ABORTED_BEFORE_PROVIDER"] },
+        "inventory.status": "released" },
+      { $set: { expiresAt: terminalCheckoutExpiry() } },
+    );
 
     results.push({
       attemptId: attempt.attemptId,

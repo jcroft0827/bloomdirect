@@ -1,4 +1,5 @@
 import type Stripe from "stripe";
+import { isStripeRecoveryIdentity, type StripeRecoveryIdentity, type StripeRecoveryCandidate } from "../paymentRecoveryPolicy";
 
 import type { BloomPaymentProvider } from "../BloomPaymentProvider";
 import {
@@ -23,7 +24,7 @@ function mapStripeStatus(
     case "canceled":
       return "canceled";
     default:
-      return "failed";
+      return "processing";
   }
 }
 
@@ -40,6 +41,33 @@ async function getStripe() {
 
   const StripeSdk = (await import("stripe")).default;
   return new StripeSdk(secretKey);
+}
+
+/** Read-only lookup. Never re-create an intent when a reference was lost.
+ * Search is eventually consistent, so zero/multiple results remain unresolved.
+ */
+export async function findExistingStripePaymentReference(
+  identity: StripeRecoveryIdentity,
+): Promise<StripeRecoveryCandidate | null> {
+  if (!isStripeRecoveryIdentity(identity)) return null;
+  const stripe = await getStripe();
+  const account = { stripeAccount: identity.accountId };
+  const result = await stripe.paymentIntents.search({
+    query: `metadata['bloomAttemptId']:'${identity.attemptId}'`,
+    limit: 2,
+  }, account);
+  if (result.has_more || result.data.length !== 1) return null;
+  // Re-read in the original connected account before accepting the identity.
+  const intent = await stripe.paymentIntents.retrieve(result.data[0].id, {}, account);
+  return {
+    id: intent.id,
+    accountId: identity.accountId,
+    livemode: intent.livemode,
+    amountCents: intent.amount,
+    currency: intent.currency,
+    metadata: intent.metadata,
+    status: mapStripeStatus(intent.status),
+  };
 }
 
 export const bloomStripePaymentProvider: BloomPaymentProvider = {
@@ -120,6 +148,8 @@ export const bloomStripePaymentProvider: BloomPaymentProvider = {
       amountCents:
         typeof intent.amount === "number" ? intent.amount : null,
       currency: intent.currency.toUpperCase(),
+      receivedAmountCents: intent.amount_received,
+      livemode: intent.livemode,
       clientSecret: intent.client_secret || undefined,
     };
   },

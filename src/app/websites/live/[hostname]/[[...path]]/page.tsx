@@ -12,6 +12,8 @@ import BloomWebsiteThemeSurface from "@/components/websites/storefront/BloomWebs
 import BloomClassicTheme from "@/components/websites/themes/BloomClassicTheme";
 import BloomElegantTheme from "@/components/websites/themes/BloomElegantTheme";
 
+import { isLiveCouponRedemptionEnabled } from "@/lib/bloom-websites/payments/checkoutPaymentPolicy";
+import BloomWebsite from "@/models/BloomWebsite";
 import { getBloomWebsiteLiveTenant } from "@/lib/bloom-websites/getBloomWebsiteLiveTenant";
 import { getBloomWebsiteStorefront } from "@/lib/bloom-websites/getBloomWebsiteStorefront";
 import { getBloomWebsiteStorefrontCatalog } from "@/lib/bloom-websites/getBloomWebsiteStorefrontCatalog";
@@ -374,9 +376,14 @@ export default async function BloomWebsiteLiveRouteBoundary({
       />
     );
   } else if (path[0] === "checkout" && path[1] === "payment") {
+    const liveCouponsEnabled = isLiveCouponRedemptionEnabled() && Boolean(await BloomWebsite.exists({
+      _id: tenant.websiteId, shop: tenant.shopId, status: "live", domainVerified: true,
+      "paymentSettings.provider": { $ne: "fiserv" },
+    }));
     content = (
       <BloomWebsitePaymentCheckout
         previewSlug={tenant.previewSlug}
+        liveCouponsEnabled={liveCouponsEnabled}
         basePath=""
       />
     );

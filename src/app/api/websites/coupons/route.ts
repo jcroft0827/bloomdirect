@@ -4,6 +4,9 @@ import authOptions from "@/lib/auth";
 import { connectToDB } from "@/lib/mongoose";
 import BloomWebsite from "@/models/BloomWebsite";
 import BloomWebsiteCoupon from "@/models/BloomWebsiteCoupon";
+import { isLiveCouponRedemptionEnabled } from "@/lib/bloom-websites/payments/checkoutPaymentPolicy";
+
+import { captureCouponTerms, buildCouponEditFilter } from "@/lib/bloom-websites/coupons/evaluateCoupon";
 
 type Payload = Record<string, unknown>;
 
@@ -27,6 +30,7 @@ function serialize(coupon: any) {
     expiresAt: coupon.expiresAt ? new Date(coupon.expiresAt).toISOString().slice(0, 10) : "",
     usageLimit: coupon.usageLimit ?? null, redemptionCount: coupon.redemptionCount || 0,
     isActive: coupon.isActive === true,
+    pendingReservationCount: Array.isArray(coupon.reservations) ? coupon.reservations.length : 0,
   };
 }
 
@@ -65,7 +69,11 @@ export async function GET() {
   const owner = await tenant();
   if (!owner) return error("Unauthorized or website not found.", 401);
   const coupons = await BloomWebsiteCoupon.find(owner).sort({ createdAt: -1 }).limit(250).lean();
-  return NextResponse.json({ coupons: coupons.map(serialize), checkoutEnabled: false });
+  const checkoutEnabled = isLiveCouponRedemptionEnabled() && Boolean(await BloomWebsite.exists({
+    _id: owner.website, shop: owner.shop, status: "live", domainVerified: true,
+    "paymentSettings.provider": { $ne: "fiserv" },
+  }));
+  return NextResponse.json({ coupons: coupons.map(serialize), checkoutEnabled }, { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function POST(request: Request) {
@@ -93,18 +101,30 @@ export async function PATCH(request: Request) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return error("Invalid request.");
   const record = body as Payload;
   if (typeof record.id !== "string" || !/^[0-9a-fA-F]{24}$/.test(record.id)) return error("Invalid coupon ID.");
-  const parsed = validate(record);
-  if (parsed.data === undefined) return error(parsed.error ?? "Invalid coupon settings.");
-  const existing = await BloomWebsiteCoupon.findOne({ ...owner, _id: record.id });
-  if (!existing) return error("Coupon not found.", 404);
-  if (existing.redemptionCount > 0 && (existing.code !== parsed.data.code || existing.discountType !== parsed.data.discountType || existing.amount !== parsed.data.amount)) {
-    return error("Used coupons cannot change their code, discount type, or amount.");
-  }
-  if (parsed.data.usageLimit !== null && existing.redemptionCount > parsed.data.usageLimit) return error("Limit cannot be below existing uses.");
   try {
-    Object.assign(existing, parsed.data);
-    await existing.save();
-    return NextResponse.json({ coupon: serialize(existing) });
+    // Status-only actions never resubmit potentially stale financial settings.
+    if (Object.keys(record).every(key => key === "id" || key === "isActive") && typeof record.isActive === "boolean") {
+      const updated = await BloomWebsiteCoupon.findOneAndUpdate(
+        { ...owner, _id: record.id }, { $set: { isActive: record.isActive } },
+        { new: true, runValidators: true },
+      );
+      if (!updated) return error("Coupon not found.", 404);
+      return NextResponse.json({ coupon: serialize(updated) });
+    }
+
+    const parsed = validate(record);
+    if (parsed.data === undefined) return error(parsed.error ?? "Invalid coupon settings.");
+    const existing = await BloomWebsiteCoupon.findOne({ ...owner, _id: record.id }).lean<any>();
+    if (!existing) return error("Coupon not found.", 404);
+    const previous = captureCouponTerms(existing);
+    const next = captureCouponTerms({ ...parsed.data, redemptionCount: existing.redemptionCount });
+    const updated = await BloomWebsiteCoupon.findOneAndUpdate(
+      { ...owner, _id: record.id, ...buildCouponEditFilter(previous, next) },
+      { $set: parsed.data },
+      { new: true, runValidators: true },
+    );
+    if (!updated) return error("Coupon settings changed, the coupon has pending payments, or the change conflicts with recorded uses. Refresh and try again. You can still pause the coupon.", 409);
+    return NextResponse.json({ coupon: serialize(updated) });
   } catch (e: unknown) {
     if (typeof e === "object" && e && "code" in e && e.code === 11000) return error("This code already exists for your website.", 409);
     return error("Could not update coupon.", 500);
@@ -120,6 +140,11 @@ export async function DELETE(request: Request) {
   const coupon = await BloomWebsiteCoupon.findOne({ ...owner, _id: id });
   if (!coupon) return error("Coupon not found.", 404);
   if (coupon.redemptionCount > 0) return error("Used coupons must be deactivated, not deleted.");
-  await BloomWebsiteCoupon.deleteOne({ ...owner, _id: id, redemptionCount: 0 });
+  // An outstanding reservation may belong to a payment in flight.
+  // Never delete the financial record until the hold has been reconciled.
+  const deleted = await BloomWebsiteCoupon.deleteOne({
+    ...owner, _id: id, redemptionCount: 0, "reservations.0": { $exists: false },
+  });
+  if (deleted.deletedCount !== 1) return error("This coupon has pending or completed payments. Pause it instead of deleting it.", 409);
   return NextResponse.json({ ok: true });
 }

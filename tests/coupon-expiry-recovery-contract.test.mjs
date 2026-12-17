@@ -14,7 +14,8 @@ test('close created or validated checkout atomically before releasing inventory'
   assert.match(code, /if \(closed\.modifiedCount !== 1\)/);
 });
 test('released, closed checkouts release coupon holds only for matching scope and attempt', () => {
-  assert.match(code, /if \(released\.released && attempt\.couponSnapshot\?\.couponId\)/);
+  assert.match(code, /if \(attempt\.couponSnapshot\?\.couponId\)/);
+  assert.ok(code.lastIndexOf("await releaseCouponUse(") < code.lastIndexOf("await releaseBloomWebsiteInventory("));
   assert.match(code, /releaseCouponUse\(\{[\s\S]*couponId: String\(attempt\.couponSnapshot\.couponId\),[\s\S]*shopId: id\(attempt\.shop\),[\s\S]*websiteId: id\(attempt\.website\),[\s\S]*attemptId: attempt\.attemptId/);
 });
 test('success and terminal payment outcomes still route through common finalizer', () => {

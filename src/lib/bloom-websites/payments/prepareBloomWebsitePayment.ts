@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import BloomWebsiteCheckoutAttempt from "@/models/BloomWebsiteCheckoutAttempt";
-import { couponSandboxEnvironmentReady, couponOwnerUiSandboxReady } from "@/lib/bloom-websites/coupons/authorizeCouponSandboxPreparation";
+import { couponOwnerUiSandboxReady } from "@/lib/bloom-websites/coupons/authorizeCouponSandboxPreparation";
+import { canRedeemCheckoutCoupon, checkoutPaymentUnavailableMessage, isStripeLiveCheckout, meetsUsdCheckoutMinimum, type CheckoutPaymentMode } from "./checkoutPaymentPolicy";
 import BloomWebsiteCoupon from "@/models/BloomWebsiteCoupon";
-import { evaluateCoupon, normalizeCouponCode } from "@/lib/bloom-websites/coupons/evaluateCoupon";
+import { evaluateCoupon, normalizeCouponCode, captureCouponTerms, type CouponTerms } from "@/lib/bloom-websites/coupons/evaluateCoupon";
 import { buildCouponPaymentSnapshot } from "@/lib/bloom-websites/coupons/buildCouponPaymentSnapshot";
 import { reserveCouponUse, releaseCouponUse } from "@/lib/bloom-websites/coupons/reserveCouponUse";
 import { connectToDB } from "@/lib/mongoose";
@@ -15,6 +17,8 @@ import {
 import type { validateBloomWebsiteCheckoutPreflight } from "@/lib/bloom-websites/validateBloomWebsiteCheckoutPreflight";
 import { getBloomWebsiteMerchantReadiness } from "./getBloomWebsiteMerchantReadiness";
 import { getBloomPaymentProvider } from "./getBloomPaymentProvider";
+import { buildCheckoutPaymentClaim } from "./buildCheckoutPaymentClaim";
+import { matchesRecordedMerchant, matchesStripeRetrievedPayment, terminalCheckoutExpiry } from "./paymentRecoveryPolicy";
 import {
   BloomPaymentProviderError,
   type BloomCreatePaymentResult,
@@ -39,14 +43,17 @@ export class BloomPreparePaymentError extends Error {
 export async function prepareBloomWebsitePayment({
   attemptId,
   preflight,
+  paymentMode,
   tipCents,
   couponCode,
   checkoutSnapshot,
 }: {
   attemptId: string;
   preflight: Preflight;
+  /** Set by the server-side storefront authorization route, never the client. */
+  paymentMode: CheckoutPaymentMode;
   tipCents: number;
-  /** Server-side integration point. Unavailable to checkout until atomic reservations ship. */
+  /** Coupon redemption uses the authorized sandbox or explicitly released live mode. */
   couponCode?: string;
   checkoutSnapshot: {
     pickupDetails?: { person:string; firstName:string; lastName:string; phone:string; instructions:string; timeFrom:string; timeTo:string };
@@ -69,6 +76,18 @@ export async function prepareBloomWebsitePayment({
 }) {
   await connectToDB();
 
+  // Recheck environment and the current preflight website before retrieving or creating a payment.
+  const sandboxAllowed = paymentMode === "sandbox" && couponOwnerUiSandboxReady() &&
+    (preflight.website.status === "preview" || preflight.website.status === "live");
+  const liveAllowed = paymentMode === "live" && isStripeLiveCheckout() &&
+    preflight.website.status === "live" && preflight.website.domainVerified === true;
+  if (!sandboxAllowed && !liveAllowed) {
+    throw new BloomPreparePaymentError("PAYMENT_UNAVAILABLE", checkoutPaymentUnavailableMessage(preflight.website.status));
+  }
+  if (couponCode && !canRedeemCheckoutCoupon(paymentMode)) {
+    throw new BloomPreparePaymentError("COUPON_REDEMPTION_UNAVAILABLE", "Coupon redemption is not available yet.");
+  }
+
   const attempt = await BloomWebsiteCheckoutAttempt.findOne({
     attemptId,
     website: preflight.website._id,
@@ -87,8 +106,23 @@ export async function prepareBloomWebsitePayment({
     attempt.status === "payment_processing" &&
     attempt.payment?.providerPaymentId
   ) {
+    const frozenCoupon = attempt.couponSnapshot;
+    const requestedCode = couponCode ? normalizeCouponCode(couponCode) : null;
+    if ((frozenCoupon?.code ?? null) !== requestedCode || (couponCode && !requestedCode) ||
+        (frozenCoupon?.tipCents ?? attempt.tip?.amountCents ?? 0) !== tipCents) {
+      throw new BloomPreparePaymentError("CHECKOUT_FINGERPRINT_MISMATCH", "Checkout details changed. Please review your order again.");
+    }
+    // A disabled release must also refuse to hand out an existing discounted intent,
+    // but confirmation/reconciliation of money already moved remains untouched.
+    if (frozenCoupon && !canRedeemCheckoutCoupon(paymentMode)) {
+      throw new BloomPreparePaymentError("COUPON_REDEMPTION_UNAVAILABLE", "Coupon redemption is not available yet.");
+    }
     const existingProvider =
       attempt.payment.provider === "fiserv" ? "fiserv" : "stripe";
+
+    if (existingProvider !== "stripe") {
+      throw new BloomPreparePaymentError("PAYMENT_PROVIDER_UNAVAILABLE", "This payment provider is not available.");
+    }
 
     const readiness = await getBloomWebsiteMerchantReadiness({
       websiteId: String(preflight.website._id),
@@ -96,7 +130,8 @@ export async function prepareBloomWebsitePayment({
       requireReady: true,
     });
 
-    if (!readiness.connection) {
+    if (!readiness.connection || !matchesRecordedMerchant(attempt.payment, readiness.connection) ||
+        (attempt.payment?.mode && attempt.payment.mode !== paymentMode)) {
       throw new BloomPreparePaymentError(
         "MERCHANT_CONNECTION_MISSING",
         "The florist payment connection could not be found.",
@@ -108,6 +143,12 @@ export async function prepareBloomWebsitePayment({
       providerPaymentId: attempt.payment.providerPaymentId,
       merchant: readiness.connection,
     });
+
+    if (!matchesStripeRetrievedPayment({ providerPaymentId: attempt.payment.providerPaymentId,
+      amountCents: attempt.payment.amountCents, mode: attempt.payment.mode }, existingPayment)) {
+      throw new BloomPreparePaymentError("PAYMENT_RECONCILIATION_REQUIRED",
+        "Payment status is being checked. Please do not submit a new checkout yet.");
+    }
 
     return {
       attemptId: attempt.attemptId,
@@ -121,13 +162,13 @@ export async function prepareBloomWebsitePayment({
           ? readiness.connection.providerAccountId
           : undefined,
       totals: {
-        subtotalCents: attempt.tax?.subtotalCents ?? preflight.totals.subtotalCents,
+        subtotalCents: frozenCoupon?.originalMerchandiseCents ?? attempt.checkoutSnapshot?.totals?.subtotalCents ?? preflight.totals.subtotalCents,
+        coupon: frozenCoupon ? { code: frozenCoupon.code, discountCents: frozenCoupon.discountCents } : null,
         fulfillmentFeeCents:
-          attempt.tax?.fulfillmentFeeCents ??
-          preflight.totals.fulfillmentFeeCents,
-        taxAmountCents: attempt.tax?.taxAmountCents ?? 0,
-        tipCents: attempt.tip?.amountCents ?? 0,
-        totalCents: attempt.tax?.finalTotalCents ?? attempt.payment.amountCents,
+          frozenCoupon?.fulfillmentFeeCents ?? attempt.checkoutSnapshot?.totals?.fulfillmentFeeCents ?? preflight.totals.fulfillmentFeeCents,
+        taxAmountCents: frozenCoupon?.taxAmountCents ?? attempt.tax?.taxAmountCents ?? 0,
+        tipCents: frozenCoupon?.tipCents ?? attempt.tip?.amountCents ?? 0,
+        totalCents: frozenCoupon?.chargedTotalCents ?? attempt.tax?.finalTotalCents ?? attempt.payment.amountCents,
       },
       existing: true,
     };
@@ -154,17 +195,7 @@ export async function prepareBloomWebsitePayment({
     );
   }
 
-  // A direct caller cannot activate coupon payments in production. The API
-  // additionally requires a private sandbox token before passing couponCode.
-  if (couponCode && !(couponSandboxEnvironmentReady() || couponOwnerUiSandboxReady())) {
-    throw new BloomPreparePaymentError(
-      "COUPON_REDEMPTION_UNAVAILABLE",
-      "Coupon redemption is not available yet.",
-      409,
-    );
-  }
-
-  let evaluatedCoupon: { id: string; code: string; discountCents: number } | null = null;
+  let evaluatedCoupon: { id: string; code: string; discountCents: number; terms: CouponTerms } | null = null;
   if (couponCode) {
     const code = normalizeCouponCode(couponCode);
     if (!code) {
@@ -186,7 +217,7 @@ export async function prepareBloomWebsitePayment({
     if (!result.ok) {
       throw new BloomPreparePaymentError("COUPON_NOT_ELIGIBLE", "Coupon is not eligible for this order.");
     }
-    evaluatedCoupon = { id: String(coupon._id), code: result.code, discountCents: result.discountCents };
+    evaluatedCoupon = { id: String(coupon._id), code: result.code, discountCents: result.discountCents, terms: captureCouponTerms(coupon) };
   }
 
   const tax = await calculateBloomWebsiteNativeCheckoutTax({
@@ -195,6 +226,14 @@ export async function prepareBloomWebsitePayment({
     tipCents,
     merchandiseDiscountCents: evaluatedCoupon?.discountCents ?? 0,
   });
+  // Reject unsupported zero / below-minimum totals before inventory or coupon holds.
+  if (!meetsUsdCheckoutMinimum(tax.finalTotalCents)) {
+    throw new BloomPreparePaymentError(
+      "PAYMENT_TOTAL_TOO_LOW",
+      "Your order total must be at least $0.50 to pay online. Please adjust your cart or remove the coupon.",
+      409,
+    );
+  }
   const couponSnapshot = evaluatedCoupon
     ? buildCouponPaymentSnapshot({
         couponId: evaluatedCoupon.id,
@@ -209,36 +248,29 @@ export async function prepareBloomWebsitePayment({
       })
     : null;
 
-  await BloomWebsiteCheckoutAttempt.updateOne(
-    { _id: attempt._id, status: "validated" },
-    {
-      $set: {
-        checkoutSnapshot: {
-          website: {
-            id: String(preflight.website._id),
-            shopId: String(preflight.shop._id),
-            siteName:
-              preflight.website.siteName ||
-              preflight.shop.businessName ||
-              "BloomWebsite",
-            previewSlug: preflight.website.previewSlug || "",
-            customDomain: preflight.website.customDomain || "",
-          },
-          customer: checkoutSnapshot.customer,
-          pickupDetails: checkoutSnapshot.pickupDetails,
-          recipientEmail: checkoutSnapshot.recipientEmail,
-          recipient: checkoutSnapshot.recipient,
-          cardMessage: checkoutSnapshot.cardMessage,
-          cardSignature: checkoutSnapshot.cardSignature,
-          deliveryInstructions: checkoutSnapshot.deliveryInstructions,
-          timezone: preflight.timezone,
-          fulfillment: preflight.fulfillment,
-          cart: preflight.cart,
-          totals: preflight.totals,
-        },
-      },
+  const frozenCheckoutSnapshot = {
+    website: {
+      id: String(preflight.website._id),
+      shopId: String(preflight.shop._id),
+      siteName:
+        preflight.website.siteName ||
+        preflight.shop.businessName ||
+        "BloomWebsite",
+      previewSlug: preflight.website.previewSlug || "",
+      customDomain: preflight.website.customDomain || "",
     },
-  );
+    customer: checkoutSnapshot.customer,
+    pickupDetails: checkoutSnapshot.pickupDetails,
+    recipientEmail: checkoutSnapshot.recipientEmail,
+    recipient: checkoutSnapshot.recipient,
+    cardMessage: checkoutSnapshot.cardMessage,
+    cardSignature: checkoutSnapshot.cardSignature,
+    deliveryInstructions: checkoutSnapshot.deliveryInstructions,
+    timezone: preflight.timezone,
+    fulfillment: preflight.fulfillment,
+    cart: preflight.cart,
+    totals: preflight.totals,
+  };
 
   const readiness = await getBloomWebsiteMerchantReadiness({
     websiteId: String(preflight.website._id),
@@ -251,8 +283,8 @@ export async function prepareBloomWebsitePayment({
       "The florist payment connection could not be found.",
     );
   }
-  if (couponCode && readiness.provider !== "stripe") {
-    throw new BloomPreparePaymentError("COUPON_SANDBOX_STRIPE_ONLY", "Coupon testing requires Stripe sandbox.", 409);
+  if (readiness.provider !== "stripe") {
+    throw new BloomPreparePaymentError("PAYMENT_PROVIDER_UNAVAILABLE", "This payment provider is not available.");
   }
 
   const reservation = await reserveBloomWebsiteInventory({
@@ -263,6 +295,7 @@ export async function prepareBloomWebsitePayment({
   const paymentProvider = getBloomPaymentProvider(readiness.provider);
   const paymentIdempotencyKey = `bloom-payment:${attempt.attemptId}`;
   const paymentStartedAt = new Date();
+  const recoveryKey = randomUUID();
 
   /*
    * Claim processor preparation before making the external API call.
@@ -271,29 +304,22 @@ export async function prepareBloomWebsitePayment({
    * This prevents a losing request from releasing inventory underneath a
    * successful processor handoff.
    */
+  const claim = buildCheckoutPaymentClaim({
+    attemptId: String(attempt._id),
+    reservationId: reservation.reservationId,
+    tax,
+    checkoutSnapshot: frozenCheckoutSnapshot,
+    couponSnapshot,
+    provider: readiness.provider,
+    merchantConnectionId: readiness.connection.id,
+    providerAccountId: readiness.connection.providerAccountId,
+    paymentMode,
+    recoveryKey,
+    paymentIdempotencyKey,
+    paymentStartedAt,
+  });
   const claimedAttempt = await BloomWebsiteCheckoutAttempt.findOneAndUpdate(
-    {
-      _id: attempt._id,
-      status: "validated",
-      "inventory.reservation": reservation.reservationId,
-    },
-    {
-      $set: {
-        status: "payment_processing",
-        "payment.provider": readiness.provider,
-        "payment.merchantConnectionId": readiness.connection.id,
-        "payment.providerPaymentId": "",
-        "payment.providerStatus": "",
-        "payment.idempotencyKey": paymentIdempotencyKey,
-        "payment.amountCents": tax.finalTotalCents,
-        "payment.paymentStartedAt": paymentStartedAt,
-        couponSnapshot,
-        "lastError.code": "",
-        "lastError.message": "",
-        "lastError.occurredAt": null,
-      },
-    },
-    { new: true },
+    claim.filter, claim.update, { new: true },
   );
 
   if (!claimedAttempt) {
@@ -308,7 +334,7 @@ export async function prepareBloomWebsitePayment({
     );
   }
 
-  let couponProviderRequestStarted = false;
+  let providerRequestStarted = false;
   try {
     // Claim the checkout attempt before reserving the coupon. The losing
     // concurrent request must never release the winning request's hold.
@@ -320,11 +346,14 @@ export async function prepareBloomWebsitePayment({
         websiteId: String(preflight.website._id),
         attemptId: attempt.attemptId,
         holdUntil: new Date(Date.now() + 30 * 60 * 1000),
+        terms: evaluatedCoupon.terms,
+        merchandiseSubtotalCents: preflight.totals.subtotalCents,
+        expectedDiscountCents: evaluatedCoupon.discountCents,
       });
       if (couponReservation === "unavailable") {
         throw new BloomPreparePaymentError(
           "COUPON_CAPACITY_UNAVAILABLE",
-          "This coupon is no longer available. Please start a new checkout.",
+          "This coupon has changed or is no longer available. Please review your order and start a new checkout.",
           409,
         );
       }
@@ -332,7 +361,7 @@ export async function prepareBloomWebsitePayment({
 
     // From this point the provider may have accepted an idempotent payment
     // even if our request times out before receiving or saving its ID.
-    couponProviderRequestStarted = evaluatedCoupon !== null;
+    providerRequestStarted = true;
     const payment: BloomCreatePaymentResult =
       await paymentProvider.createPayment({
         attemptId: attempt.attemptId,
@@ -346,14 +375,16 @@ export async function prepareBloomWebsitePayment({
           bloomAttemptId: attempt.attemptId,
           bloomWebsiteId: String(preflight.website._id),
           bloomShopId: String(preflight.shop._id),
+          bloomRecoveryKey: recoveryKey,
         },
       });
 
-    await BloomWebsiteCheckoutAttempt.updateOne(
+    const referenceSaved = await BloomWebsiteCheckoutAttempt.updateOne(
       {
         _id: attempt._id,
         status: "payment_processing",
         "payment.idempotencyKey": paymentIdempotencyKey,
+        "payment.providerPaymentId": { $in: ["", null, payment.providerPaymentId] },
       },
       {
         $set: {
@@ -369,6 +400,11 @@ export async function prepareBloomWebsitePayment({
       },
     );
 
+    if (referenceSaved.matchedCount !== 1) {
+      throw new BloomPreparePaymentError("PAYMENT_RECONCILIATION_REQUIRED",
+        "Payment status is being checked. Please do not submit a new checkout yet.");
+    }
+
     return {
       attemptId: attempt.attemptId,
       provider: payment.provider,
@@ -383,6 +419,7 @@ export async function prepareBloomWebsitePayment({
           : undefined,
       totals: {
         subtotalCents: preflight.totals.subtotalCents,
+        coupon: couponSnapshot ? { code: couponSnapshot.code, discountCents: couponSnapshot.discountCents } : null,
         fulfillmentFeeCents: preflight.totals.fulfillmentFeeCents,
         taxAmountCents: tax.taxAmountCents,
         tipCents: tax.tipCents,
@@ -414,7 +451,7 @@ export async function prepareBloomWebsitePayment({
       persistedAttempt.payment.providerPaymentId.trim()
     ) {
       await BloomWebsiteCheckoutAttempt.updateOne(
-        { _id: attempt._id },
+        { _id: attempt._id, status: "payment_processing" },
         {
           $set: {
             "lastError.code":
@@ -431,10 +468,9 @@ export async function prepareBloomWebsitePayment({
     }
 
     // A missing local provider ID does NOT prove the provider never created a
-    // payment. If we reached the create call, retain BOTH the coupon and
-    // inventory reservations and leave the attempt processing for reconciliation.
-    // Releasing only inventory here could oversell a paid coupon checkout.
-    if (evaluatedCoupon && couponProviderRequestStarted) {
+    // payment. If we reached the create call, retain ALL inventory/coupon
+    // reservations and the durable attempt, even for a non-coupon order.
+    if (providerRequestStarted) {
       await BloomWebsiteCheckoutAttempt.updateOne(
         { _id: attempt._id, status: "payment_processing" },
         { $set: {
@@ -450,8 +486,26 @@ export async function prepareBloomWebsitePayment({
       );
     }
 
-    // Provider creation was never invoked. It is safe to release the coupon
-    // reservation, if any, along with the inventory reservation below.
+    // Provider creation was never invoked. Durably close this exact claim
+    // before cleanup, so a crash during release can be retried safely.
+    const failureMessage = providerError?.message || "Payment could not be started.";
+    const closed = await BloomWebsiteCheckoutAttempt.updateOne(
+      {
+        _id: attempt._id, status: "payment_processing",
+        "payment.idempotencyKey": paymentIdempotencyKey,
+        "payment.providerPaymentId": { $in: ["", null] },
+      },
+      { $set: {
+        status: "failed", expiresAt: null,
+        "lastError.code": "PAYMENT_ABORTED_BEFORE_PROVIDER",
+        "lastError.message": failureMessage,
+        "lastError.occurredAt": new Date(),
+      } },
+    );
+    if (closed.modifiedCount !== 1) {
+      throw new BloomPreparePaymentError("PAYMENT_RECONCILIATION_REQUIRED",
+        "Payment status is being checked. Please do not submit a new checkout yet.");
+    }
     if (evaluatedCoupon) {
       await releaseCouponUse({
         couponId: evaluatedCoupon.id,
@@ -466,24 +520,10 @@ export async function prepareBloomWebsitePayment({
       reason: "Payment provider could not start checkout.",
     });
 
-    const failureMessage =
-      providerError?.message || "Payment could not be started.";
-
     await BloomWebsiteCheckoutAttempt.updateOne(
-      {
-        _id: attempt._id,
-        status: "payment_processing",
-        "payment.providerPaymentId": { $in: ["", null] },
-      },
-      {
-        $set: {
-          status: "failed",
-          "lastError.code":
-            providerError?.code || "PAYMENT_PREPARATION_FAILED",
-          "lastError.message": failureMessage,
-          "lastError.occurredAt": new Date(),
-        },
-      },
+      { _id: attempt._id, status: "failed", "lastError.code": "PAYMENT_ABORTED_BEFORE_PROVIDER",
+        "inventory.status": "released" },
+      { $set: { expiresAt: terminalCheckoutExpiry() } },
     );
 
     if (error instanceof BloomPreparePaymentError) {

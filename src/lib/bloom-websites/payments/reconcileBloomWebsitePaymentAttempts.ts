@@ -1,6 +1,8 @@
 import { connectToDB } from "@/lib/mongoose";
 import BloomWebsiteCheckoutAttempt from "@/models/BloomWebsiteCheckoutAttempt";
 import { finalizeBloomWebsitePayment } from "./finalizeBloomWebsitePayment";
+import { reconcileMissingStripePaymentReferences } from "./reconcileMissingStripePaymentReferences";
+import { legacyUnresolvedCheckoutFilter } from "./paymentRecoveryPolicy";
 
 export async function reconcileBloomWebsitePaymentAttempts({
   limit = 25,
@@ -10,6 +12,10 @@ export async function reconcileBloomWebsitePaymentAttempts({
   await connectToDB();
 
   const safeLimit = Math.max(1, Math.min(100, Math.round(limit)));
+
+  // Preserve still-existing legacy unresolved attempts before relying on TTL.
+  await BloomWebsiteCheckoutAttempt.updateMany(legacyUnresolvedCheckoutFilter(), { $set: { expiresAt: null } });
+  const missingReferences = await reconcileMissingStripePaymentReferences(safeLimit);
 
   const attempts = await BloomWebsiteCheckoutAttempt.find({
     status: { $in: ["payment_processing", "payment_succeeded"] },
@@ -45,5 +51,6 @@ export async function reconcileBloomWebsitePaymentAttempts({
   return {
     checked: attempts.length,
     results,
+    missingReferences,
   };
 }

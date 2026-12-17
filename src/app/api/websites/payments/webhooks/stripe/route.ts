@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { connectToDB } from "@/lib/mongoose";
 import { bloomStripePaymentProvider } from "@/lib/bloom-websites/payments/providers/stripe";
 import { finalizeBloomWebsitePayment } from "@/lib/bloom-websites/payments/finalizeBloomWebsitePayment";
+import { shouldRetryPaymentWebhook } from "@/lib/bloom-websites/payments/paymentRecoveryPolicy";
 import { BloomPaymentProviderError } from "@/lib/bloom-websites/payments/types";
 import BloomWebsiteCheckoutAttempt from "@/models/BloomWebsiteCheckoutAttempt";
 import {
@@ -64,16 +65,9 @@ export async function POST(request: Request) {
         attemptId: attempt.attemptId,
       });
     } catch (error: any) {
-      /*
-       * Processing/failed/canceled events are expected not to finalize.
-       * For a succeeded event, return 500 on retryable reconciliation
-       * failures so Stripe retries delivery.
-       */
-      if (
-        (event.eventType === "payment_intent.succeeded" &&
-          error?.retryable === true) ||
-        error?.code === "PAYMENT_TERMINAL_CLEANUP_FAILED"
-      ) {
+      // Only expected waiting or fully reconciled terminal states are acks.
+      // Unexpected DB/network/coupon-cleanup errors must be retried.
+      if (shouldRetryPaymentWebhook(event.eventType, error?.code)) {
         console.error("Retryable Stripe reconciliation failure:", error);
         return NextResponse.json(
           { error: "Reconciliation retry required." },

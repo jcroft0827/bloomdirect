@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { canRedeemCheckoutCoupon, checkoutPaymentUnavailableMessage, resolveCheckoutPaymentMode } from "@/lib/bloom-websites/payments/checkoutPaymentPolicy";
+import { isBloomWebsiteRequestHostMatch } from "@/lib/bloom-websites/storefront-hostname";
 import { authorizeCouponSandboxPreparation, couponOwnerUiSandboxReady } from "@/lib/bloom-websites/coupons/authorizeCouponSandboxPreparation";
 
 import { authorizeBloomWebsiteStorefrontAccess } from "@/lib/bloom-websites/authorizeBloomWebsiteStorefrontAccess";
@@ -91,8 +93,7 @@ export async function POST(request: Request, { params }: RouteContext) {
     const tipCents = Number(body.tipCents ?? 0);
     const submittedCoupon = clean(body.couponCode);
     const hasCouponInput = body.couponCode !== undefined && body.couponCode !== null && body.couponCode !== "";
-    // Public clients never receive a coupon activation capability. A specific
-    // development-only Stripe test-key + secret-token guard is checked below.
+    // The server decides whether coupon redemption is enabled for this payment mode.
     if (hasCouponInput && (!submittedCoupon || submittedCoupon.length > 64)) {
       return NextResponse.json({ error: "Invalid coupon code.", code: "INVALID_COUPON" }, { status: 400 });
     }
@@ -130,8 +131,7 @@ export async function POST(request: Request, { params }: RouteContext) {
       return access.response;
     }
 
-    // UI sandbox and private-token sandbox must share the same authorization
-    // decision as the checkout capability endpoint. Never enable public coupons here.
+    // Sandbox eligibility is independent from the live coupon release switch.
     const couponProvider = website.paymentSettings?.provider === "fiserv" ? "fiserv" : "stripe";
     const ownerSandboxAuthorized = access.mode === "owner_preview" &&
       couponProvider === "stripe" && couponOwnerUiSandboxReady();
@@ -139,7 +139,20 @@ export async function POST(request: Request, { params }: RouteContext) {
       token: request.headers.get("x-bloom-coupon-sandbox-token") ?? "",
       paymentProvider: couponProvider,
     });
-    if (hasCouponInput && !(ownerSandboxAuthorized || tokenSandboxAuthorized)) {
+    const paymentMode = resolveCheckoutPaymentMode({
+      provider: couponProvider,
+      status: website.status,
+      domainVerified: website.domainVerified,
+      hostMatches: isBloomWebsiteRequestHostMatch(request.headers, website.customDomain),
+      sandboxAuthorized: ownerSandboxAuthorized || tokenSandboxAuthorized,
+    });
+    if (!paymentMode) {
+      return NextResponse.json(
+        { error: checkoutPaymentUnavailableMessage(website.status), code: "PAYMENT_UNAVAILABLE" },
+        { status: 409 },
+      );
+    }
+    if (hasCouponInput && !canRedeemCheckoutCoupon(paymentMode)) {
       return NextResponse.json(
         { error: "Coupon redemption is not available yet.", code: "COUPON_REDEMPTION_UNAVAILABLE" },
         { status: 409 },
@@ -241,6 +254,7 @@ export async function POST(request: Request, { params }: RouteContext) {
     const result = await prepareBloomWebsitePayment({
       attemptId,
       preflight,
+      paymentMode,
       tipCents,
       couponCode: hasCouponInput ? submittedCoupon : undefined,
       checkoutSnapshot: {

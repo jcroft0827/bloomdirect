@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * Pure, deterministic coupon eligibility calculation.
  * No client-supplied amount from this function is authoritative for payment.
@@ -89,5 +91,102 @@ export function evaluateCoupon(input: {
     code,
     discountCents,
     merchandiseAfterDiscountCents: merchandiseSubtotalCents - discountCents,
+  };
+}
+
+/** Snapshot only the financial terms; redemption counters are live state. */
+export function captureCouponTerms(coupon: CouponDefinition) {
+  const startsAt = validDate(coupon.startsAt);
+  const expiresAt = validDate(coupon.expiresAt);
+  if (startsAt === undefined || expiresAt === undefined) {
+    throw new Error("Invalid coupon dates.");
+  }
+  return {
+    code: coupon.code,
+    discountType: coupon.discountType,
+    amount: coupon.amount,
+    minimumMerchandiseCents: coupon.minimumMerchandiseCents,
+    startsAt: startsAt === null ? null : new Date(startsAt),
+    expiresAt: expiresAt === null ? null : new Date(expiresAt),
+    usageLimit: coupon.usageLimit ?? null,
+    isActive: coupon.isActive,
+  };
+}
+
+export type CouponTerms = ReturnType<typeof captureCouponTerms>;
+
+function financialTerms(terms: CouponTerms) {
+  const { isActive: _isActive, ...financial } = terms;
+  return financial;
+}
+
+/** Build the SAME atomic predicate used by production and Mongo race tests.
+ * Expired holds still count: only reconciliation may release them.
+ */
+export function buildCouponReservationWrite(input: {
+  terms: CouponTerms;
+  attemptId: string;
+  merchandiseSubtotalCents: number;
+  expectedDiscountCents: number;
+  holdUntil: Date;
+  now: Date;
+}) {
+  const { terms, attemptId, merchandiseSubtotalCents, expectedDiscountCents, holdUntil, now } = input;
+  const result = evaluateCoupon({
+    coupon: { ...terms, redemptionCount: 0 },
+    code: terms.code,
+    merchandiseSubtotalCents,
+    now,
+  });
+  if (!result.ok || result.discountCents !== expectedDiscountCents || !Number.isFinite(now.getTime())) return null;
+
+  const termsKey = createHash("sha256").update(JSON.stringify({
+    terms, merchandiseSubtotalCents, expectedDiscountCents,
+  })).digest("hex");
+  const expiry = terms.expiresAt?.getTime();
+  const expiresAtExclusive = expiry === undefined ? null : new Date(expiry +
+    (expiry % 86400000 === 0 ? 86400000 : 0));
+  // Check time again in Mongo at the atomic write boundary.
+  const timePredicates = [
+    ...(terms.startsAt ? [{ $lte: [terms.startsAt, "$$NOW"] }] : []),
+    ...(expiresAtExclusive ? [{ $lt: ["$$NOW", expiresAtExclusive] }] : []),
+  ];
+  const currentHolds = { $size: { $ifNull: ["$reservations", []] } };
+  const usedAndHeld = { $add: ["$redemptionCount", currentHolds] };
+  return {
+    termsKey,
+    filter: {
+      ...terms,
+      isActive: true,
+      redeemedAttemptIds: { $ne: attemptId },
+      "reservations.attemptId": { $ne: attemptId },
+      $expr: { $and: [
+        ...timePredicates,
+        { $lt: [currentHolds, 500] },
+        { $or: [
+          { $eq: ["$usageLimit", null] },
+          { $lt: [usedAndHeld, "$usageLimit"] },
+        ] },
+      ] },
+    },
+    update: { $push: { reservations: { attemptId, expiresAt: holdUntil, termsKey } } },
+  };
+}
+
+/** All protected terms and live hold/count conditions are checked in the
+ * write predicate, NOT just against an earlier read of the coupon.
+ * Pausing/reactivating and description edits leave existing payments alone.
+ */
+export function buildCouponEditFilter(previous: CouponTerms, next: CouponTerms) {
+  const changed = JSON.stringify(financialTerms(previous)) !== JSON.stringify(financialTerms(next));
+  const coreChanged = previous.code !== next.code ||
+    previous.discountType !== next.discountType || previous.amount !== next.amount;
+  return {
+    ...previous,
+    ...(changed ? { "reservations.0": { $exists: false } } : {}),
+    ...(coreChanged ? { redemptionCount: 0 } : {}),
+    ...(next.usageLimit !== null ? { $expr: {
+      $lte: [{ $add: ["$redemptionCount", { $size: { $ifNull: ["$reservations", []] } }] }, next.usageLimit],
+    } } : {}),
   };
 }
