@@ -5,6 +5,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import Link from "next/link";
+import type { PublicBloomWebsiteMarketing } from "@/lib/bloom-websites/publicMarketing";
 
 const websiteFeatures = [
   "Build and preview before paying",
@@ -19,7 +20,7 @@ const websiteFeatures = [
   "$0 Bloom order fees",
 ];
 
-export default function HomePricing() {
+export default function HomePricing({ marketing }: { marketing: PublicBloomWebsiteMarketing }) {
   return (
     <section id="pricing" className="bg-white py-20 sm:py-24">
       <div className="mx-auto max-w-7xl px-5 sm:px-6 lg:px-8">
@@ -44,21 +45,31 @@ export default function HomePricing() {
                 BloomWebsites Standard
               </div>
 
-              <div className="mt-7">
-                <div className="flex items-end gap-2">
-                  <span className="text-5xl font-black tracking-tight">
-                    $129
-                  </span>
-                  <span className="pb-1 text-base font-bold text-purple-200">
-                    /month
-                  </span>
+              {marketing.introOpen ? (
+                <div className="mt-7">
+                  <p className="text-xs font-black uppercase tracking-wider text-emerald-200">Annual launch offer · Save {marketing.discount}</p>
+                  <div className="mt-2 flex flex-wrap items-end gap-x-2 gap-y-1">
+                    <span className="text-5xl font-black tracking-tight">{marketing.intro}</span>
+                    <span className="pb-1 text-base font-bold text-purple-100">first year</span>
+                  </div>
+                  <p className="mt-3 text-sm font-bold text-white">Then {marketing.annual}/year unless canceled.</p>
+                  <p className="mt-3 text-xs leading-5 text-purple-100">{marketing.eligibility}</p>
+                  <div className="mt-5 border-t border-white/20 pt-4 text-sm leading-6 text-purple-100">
+                    Prefer monthly billing? <strong className="text-white">{marketing.monthly}/month</strong>.
+                  </div>
                 </div>
-
-                <p className="mt-4 text-sm leading-6 text-purple-100">
-                  Or <strong className="text-white">$1,349/year</strong> — save
-                  $199 compared with monthly billing.
-                </p>
-              </div>
+              ) : (
+                <div className="mt-7">
+                  <div className="flex items-end gap-2">
+                    <span className="text-5xl font-black tracking-tight">{marketing.monthly}</span>
+                    <span className="pb-1 text-base font-bold text-purple-200">/month</span>
+                  </div>
+                  <p className="mt-4 text-sm leading-6 text-purple-100">
+                    Or <strong className="text-white">{marketing.annual}/year</strong> — save {marketing.annualSavings} compared with monthly billing.
+                  </p>
+                </div>
+              )}
+              {marketing.paused && <p className="mt-4 text-xs leading-5 text-purple-100">New subscriptions and first-time publishing are currently paused. You can build and preview now.</p>}
 
               <div className="mt-7 space-y-2 rounded-2xl bg-white/10 p-4">
                 <p className="font-black">$0 setup</p>

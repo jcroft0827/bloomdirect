@@ -1,6 +1,6 @@
-import { homeFaqs } from "@/lib/homeFaqs";
+import type { HomeFaq } from "@/lib/homeFaqs";
 
-export default function HomeFAQ() {
+export default function HomeFAQ({ faqs }: { faqs: HomeFaq[] }) {
   return (
     <section id="faq" className="bg-white py-20 sm:py-24">
       <div className="mx-auto max-w-5xl px-5 sm:px-6 lg:px-8">
@@ -14,7 +14,7 @@ export default function HomeFAQ() {
         </div>
 
         <div className="mt-10 grid gap-4 md:grid-cols-2">
-          {homeFaqs.map((faq) => (
+          {faqs.map((faq) => (
             <article
               key={faq.question}
               className="rounded-3xl border border-slate-200 bg-slate-50 p-6"

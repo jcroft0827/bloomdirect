@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import HomeHeader from "@/components/HomeHeader";
 import HomeFooter from "@/components/HomeFooter";
+import { getPublicBloomWebsiteMarketing } from "@/lib/bloom-websites/publicMarketing";
 
 export const metadata: Metadata = {
   title: "Florist Ecommerce Websites & Online Ordering | BloomWebsites",
@@ -16,7 +17,10 @@ export const metadata: Metadata = {
   },
 };
 
+export const dynamic = "force-dynamic";
 export default function Page() {
+  const marketing = getPublicBloomWebsiteMarketing();
+
   return (
     <>
       <HomeHeader />
@@ -26,8 +30,8 @@ export default function Page() {
             <p className="font-black uppercase tracking-[0.2em] text-purple-700">BloomWebsites by GetBloomDirect</p>
             <h1 className="mt-5 max-w-4xl text-4xl font-black tracking-tight text-slate-950 sm:text-5xl">Florist ecommerce built for selling flowers online</h1>
             <p className="mt-6 max-w-3xl text-lg leading-8 text-slate-700">An online flower shop has different needs from a typical retail store. BloomWebsites is designed to bring the storefront and the day-to-day florist order workflow together.</p>
-            <div className="mt-6 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm font-semibold text-amber-950">
-              Early access: Build and preview your florist website free today. New publishing and paid activations are temporarily paused.
+            <div className={`mt-6 rounded-2xl border p-4 text-sm font-semibold ${marketing.paused ? "border-amber-200 bg-amber-50 text-amber-950" : "border-emerald-200 bg-emerald-50 text-emerald-950"}`}>
+              {marketing.status}
             </div>
             <div className="mt-8 flex flex-wrap gap-3">
               <Link href="/register" className="rounded-2xl bg-purple-700 px-6 py-3 font-bold text-white hover:bg-purple-800">Start building free</Link>
@@ -46,7 +50,7 @@ export default function Page() {
       </section>
       <section className="rounded-3xl border border-slate-200 bg-white p-7 shadow-sm sm:p-9">
         <h2 className="text-2xl font-black tracking-tight text-slate-950">Payments, tips, and promotions</h2>
-        <p className="mt-4 leading-7 text-slate-700">BloomWebsites supports merchant-controlled payment settings, optional gratuities and coupon workflows. Taxability and applicable charges depend on shop configuration and local requirements. Test the complete flow before launching.</p>
+        <p className="mt-4 leading-7 text-slate-700">BloomWebsites supports merchant-controlled payment settings and optional gratuities. Storefront coupon redemption remains subject to release availability. Taxability and applicable charges depend on shop configuration and local requirements. Test the complete flow before launching.</p>
       </section>
       <section className="rounded-3xl border border-slate-200 bg-white p-7 shadow-sm sm:p-9">
         <h2 className="text-2xl font-black tracking-tight text-slate-950">Orders and notifications</h2>
@@ -54,7 +58,7 @@ export default function Page() {
       </section>
       <section className="rounded-3xl border border-slate-200 bg-white p-7 shadow-sm sm:p-9">
         <h2 className="text-2xl font-black tracking-tight text-slate-950">Plan for an orderly launch</h2>
-        <p className="mt-4 leading-7 text-slate-700">Build and preview your store before switching from your current provider. New BloomWebsites publication and subscriptions are temporarily paused while we complete release preparation.</p>
+        <p className="mt-4 leading-7 text-slate-700">Build and preview your store before switching from your current provider. {marketing.status}</p>
       </section>
           <section className="rounded-3xl bg-purple-950 p-7 text-white sm:p-10">
             <h2 className="text-2xl font-black">Explore the BloomWebsites builder</h2>

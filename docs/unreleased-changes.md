@@ -115,3 +115,14 @@ See `docs/launch-readiness-20261217.md` for the condensed December 21 target and
 - Use a one-hour intro checkout lifetime; test-date override requires test Stripe credentials and the connected isolated development DB.
 - Display first-year and renewal pricing in dashboard checkout. Add boundary, eligibility, price/coupon validation and stale quote tests; extend isolated Mongo race coverage.
 - Create and verify separate test/live Stripe coupons before release. Public homepage announcements and pricing are still pending; production hold unchanged.
+
+## 2026-12-28 — Public launch announcement and introductory annual pricing
+- Advertise the first-year promotional price with regular renewal, terms and
+  monthly alternative. Derive the offer window and the price from the same
+  billing policy; remove public promotion copy after expiration.
+- Use the existing default-closed activation hold to reflect actual launch
+  status on public landing pages and guides; keep checkout and publication
+  controls unchanged. Preserve standard pricing in structured price data
+  and use the same FAQ content for rendering and structured FAQ data.
+- Local typecheck, build and desktop/mobile visual review remain pending;
+  see docs/public-launch-marketing-20261228.md.

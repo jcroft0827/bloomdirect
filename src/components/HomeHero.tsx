@@ -7,6 +7,7 @@ import {
   Truck,
 } from "lucide-react";
 import Link from "next/link";
+import type { PublicBloomWebsiteMarketing } from "@/lib/bloom-websites/publicMarketing";
 
 const trustItems = [
   "Build and preview free",
@@ -14,7 +15,7 @@ const trustItems = [
   "$0 Bloom order fees",
 ];
 
-export default function HomeHero() {
+export default function HomeHero({ marketing }: { marketing: PublicBloomWebsiteMarketing }) {
   return (
     <section className="relative overflow-hidden bg-white">
       <div className="absolute inset-x-0 top-0 h-[520px] bg-gradient-to-b from-purple-50 via-white to-white" />
@@ -38,9 +39,22 @@ export default function HomeHero() {
             place.
           </p>
 
-          <p className="mt-5 max-w-2xl rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm font-semibold leading-6 text-amber-950">
-            Early access is open: build and preview your BloomWebsite for free. New publishing and paid website activation are temporarily paused.
+          <p className={`mt-5 max-w-2xl rounded-xl border px-4 py-3 text-sm font-semibold leading-6 ${marketing.paused ? "border-amber-200 bg-amber-50 text-amber-950" : "border-emerald-200 bg-emerald-50 text-emerald-950"}`}>
+            {marketing.status}
           </p>
+
+          {marketing.introOpen && (
+            <aside className="mt-5 max-w-2xl rounded-2xl border border-purple-200 bg-purple-50 p-5 sm:p-6" aria-label="Annual launch offer">
+              <p className="text-xs font-black uppercase tracking-wider text-purple-700">Limited-time launch offer</p>
+              <div className="mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                <span className="text-4xl font-black tracking-tight text-purple-950">{marketing.intro}</span>
+                <span className="text-base font-bold text-purple-950">first year</span>
+                <span className="rounded-full bg-emerald-100 px-3 py-1 text-sm font-black text-emerald-800">Save {marketing.discount}</span>
+              </div>
+              <p className="mt-2 text-sm font-semibold text-slate-700">Then {marketing.annual}/year unless canceled. {marketing.paused ? "Available when subscriptions open." : ""}</p>
+              <p className="mt-2 text-xs leading-5 text-slate-600">{marketing.eligibility}</p>
+            </aside>
+          )}
 
           <div className="mt-8 flex flex-col gap-3 sm:flex-row">
             <Link
@@ -93,7 +107,7 @@ export default function HomeHero() {
                 </p>
               </div>
               <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-black text-emerald-700">
-                Live
+                Example
               </span>
             </div>
 
@@ -161,7 +175,7 @@ export default function HomeHero() {
                   <p className="text-xs font-bold uppercase tracking-wider text-slate-400">
                     BloomWebsites Standard
                   </p>
-                  <p className="mt-1 text-lg font-black">$129/month</p>
+                  <p className="mt-1 text-lg font-black">{marketing.monthly}/month</p>
                 </div>
                 <p className="text-sm font-black text-emerald-400">
                   $0 Bloom order fees

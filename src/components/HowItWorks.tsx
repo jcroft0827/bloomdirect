@@ -27,7 +27,7 @@ const steps = [
     icon: Globe2,
     title: "Pay when you launch",
     description:
-      "Activate BloomWebsites Standard only when you are ready to publish. Choose $129/month or $1,349/year.",
+      "Activate BloomWebsites Standard only when you are ready to publish. Choose monthly or annual billing; see current pricing below.",
   },
   {
     number: "04",

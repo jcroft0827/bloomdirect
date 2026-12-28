@@ -11,7 +11,9 @@ import HomePricing from "@/components/HomePricing";
 import HomeSupport from "@/components/HomeSupport";
 import HomeWhySwitch from "@/components/HomeWhySwitch";
 import HowItWorks from "@/components/HowItWorks";
-import { homeFaqs } from "@/lib/homeFaqs";
+import { getHomeFaqs } from "@/lib/homeFaqs";
+import { getPublicBloomWebsiteMarketing } from "@/lib/bloom-websites/publicMarketing";
+import { BLOOM_WEBSITE_MONTHLY_PRICE_CENTS, BLOOM_WEBSITE_ANNUAL_PRICE_CENTS } from "@/lib/bloom-websites/billing/plans";
 import type { Metadata } from "next";
 
 const siteUrl = "https://www.getbloomdirect.com";
@@ -22,7 +24,7 @@ export const metadata: Metadata = {
       "BloomWebsites by GetBloomDirect | Florist Websites & Ecommerce",
   },
   description:
-    "Build a florist ecommerce website with online ordering, delivery and pickup, Stripe payments, tax tools, order workflows, refunds, recipes, and no Bloom order fees. Build and preview free; publishing is coming soon.",
+    "Build a florist ecommerce website with online ordering, delivery and pickup, Stripe payments, tax tools, order workflows, refunds, recipes, and no Bloom order fees. Build and preview free; pay when you are ready to activate.",
   keywords: [
     "florist website builder",
     "florist ecommerce website",
@@ -44,7 +46,7 @@ export const metadata: Metadata = {
     title:
       "BloomWebsites by GetBloomDirect | Florist Websites & Ecommerce",
     description:
-      "Build and preview your florist website free. Publishing is coming soon.",
+      "Build and preview your florist website free. View current subscription pricing.",
     images: [
       {
         url: "/og-image.png",
@@ -64,9 +66,12 @@ export const metadata: Metadata = {
   },
 };
 
-export const revalidate = 3600;
+// Pricing must follow the offer cutoff, not a cached build-time date.
+export const dynamic = "force-dynamic";
 
 export default function Home() {
+  const marketing = getPublicBloomWebsiteMarketing();
+  const homeFaqs = getHomeFaqs(marketing);
   const organizationId = `${siteUrl}/#organization`;
   const bloomWebsitesId = `${siteUrl}/#bloomwebsites`;
   const networkId = `${siteUrl}/#getbloomdirect-network`;
@@ -132,14 +137,14 @@ export default function Home() {
       {
         "@type": "Offer",
         name: "BloomWebsites Standard Monthly",
-        price: "129",
+        price: String(BLOOM_WEBSITE_MONTHLY_PRICE_CENTS / 100),
         priceCurrency: "USD",
         url: `${siteUrl}/#pricing`,
       },
       {
         "@type": "Offer",
         name: "BloomWebsites Standard Annual",
-        price: "1349",
+        price: String(BLOOM_WEBSITE_ANNUAL_PRICE_CENTS / 100),
         priceCurrency: "USD",
         url: `${siteUrl}/#pricing`,
       },
@@ -245,19 +250,19 @@ export default function Home() {
 
       <div className="min-h-screen bg-white">
         <HomeHeader />
-        <HomeHero />
+        <HomeHero marketing={marketing} />
 
         <HomeFeatures />
         <HowItWorks />
         <HomeWhySwitch />
 
-        <HomePricing />
+        <HomePricing marketing={marketing} />
 
         <HomeNetworkGrowth />
         <HomeNetworkStats />
 
         <HomeSupport />
-        <HomeFAQ />
+        <HomeFAQ faqs={homeFaqs} />
         <HomeCTA />
         <HomeFooter />
       </div>

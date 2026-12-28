@@ -14,8 +14,7 @@ export default function HomeCTA() {
           </h2>
           <p className="mt-4 text-base leading-7 text-purple-100">
             Create the storefront, load your products, configure delivery, and
-            preview the whole experience before the $129/month subscription
-            begins.
+            preview the whole experience before your website subscription begins.
           </p>
 
           <div className="mt-5 flex flex-wrap gap-x-5 gap-y-2 text-sm font-bold text-purple-100">
