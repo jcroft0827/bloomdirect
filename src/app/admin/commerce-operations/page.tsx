@@ -11,6 +11,8 @@ import {
   type OperationView,
 } from "@/lib/bloom-websites/operations/commerceOperationsPolicy";
 import RefreshOperations from "./RefreshOperations";
+import RecoveryJobHealth from "./RecoveryJobHealth";
+import { readRecoveryJobHealth } from "@/lib/bloom-websites/operations/readRecoveryJobHealth";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -66,7 +68,10 @@ export default async function CommerceOperationsPage({ searchParams }: {
   const params = await searchParams;
   const view = parseOperationView(params.view);
   const page = parseOperationPage(params.page);
-  const data = await readCommerceOperations(view, page).catch(() => null);
+  const [data, jobHealth] = await Promise.all([
+    readCommerceOperations(view, page).catch(() => null),
+    readRecoveryJobHealth().catch(() => null),
+  ]);
   const count = data?.counts[view] ?? 0;
   const lastPage = Math.max(1, Math.ceil(count / OPERATION_PAGE_SIZE));
 
@@ -80,6 +85,7 @@ export default async function CommerceOperationsPage({ searchParams }: {
         </div>
         <RefreshOperations />
       </header>
+      <RecoveryJobHealth health={jobHealth} />
       {!data ? <Unavailable /> : <>
         <nav aria-label="Operations categories" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
           {OPERATION_VIEWS.map(key => {
@@ -148,7 +154,7 @@ export default async function CommerceOperationsPage({ searchParams }: {
             </div>
           </div>
         </section>
-        <p className="text-xs leading-relaxed text-slate-500">Payment reference and paid-finalization grace: 2 minutes. Other unresolved payments and waiting delivery tasks: 15 minutes. Expired reservations include normal recovery backlog. Findings are not proof of payment failure, email delivery, or POS import. This view does not check providers or cron availability.</p>
+        <p className="text-xs leading-relaxed text-slate-500">Payment reference and paid-finalization grace: 2 minutes. Other unresolved payments and waiting delivery tasks: 15 minutes. Expired reservations include normal recovery backlog. Findings are not proof of payment failure, email delivery, or POS import. This exception view does not directly check external providers.</p>
       </>}
     </div>
   );

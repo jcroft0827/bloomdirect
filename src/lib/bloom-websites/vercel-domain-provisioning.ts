@@ -71,6 +71,24 @@ function buildTeamQuery(teamId: string) {
   return teamId ? `teamId=${encodeURIComponent(teamId)}` : "";
 }
 
+class VercelHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+// Only used when no mutating request was sent, or the provider definitively
+// rejected that request. Timeouts and unknown outcomes must retain the fence.
+export class SafeDomainOperationFailure extends Error {}
+
+function isDefinitiveRejection(error: unknown) {
+  return error instanceof VercelHttpError && [400, 401, 403, 404, 409, 422].includes(error.status);
+}
+
+async function observeBeforeMutation(domain: string) {
+  try { return await getBloomWebsiteVercelStatus(domain); }
+  catch { throw new SafeDomainOperationFailure("Bloom could not check hosting before making a change. Try again shortly."); }
+}
+
 async function parseVercelResponse<T>(response: Response): Promise<T> {
   const raw = await response.text();
   let payload = {} as T & VercelApiError;
@@ -89,7 +107,7 @@ async function parseVercelResponse<T>(response: Response): Promise<T> {
       payload.error?.message ||
       `Vercel returned HTTP ${response.status}.`;
 
-    throw new Error(message);
+    throw new VercelHttpError(response.status, message);
   }
 
   return payload;
@@ -119,6 +137,8 @@ async function vercelFetch<T>(
       ...(init.headers || {}),
     },
     cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
   });
 
   return parseVercelResponse<T>(response);
@@ -203,30 +223,24 @@ export async function addBloomWebsiteDomainToVercel(domain: string) {
     } satisfies BloomWebsiteVercelStatus;
   }
 
-  try {
-    await vercelFetch<VercelProjectDomain>(
-      `/v10/projects/${encodeURIComponent(config.project)}/domains`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          name: domain,
-        }),
-      },
-    );
-  } catch (error) {
-    /*
-     * "Already attached" is harmless, but permission,
-     * ownership, plan, and provider failures must not be
-     * swallowed.
-     */
-    const existingStatus = await getBloomWebsiteVercelStatus(domain);
-
-    if (!existingStatus.attached) {
-      throw error;
+  const before = await observeBeforeMutation(domain);
+  if (!before.attached) {
+    try {
+      await vercelFetch<VercelProjectDomain>(
+        `/v10/projects/${encodeURIComponent(config.project)}/domains`,
+        { method: "POST", body: JSON.stringify({ name: domain }) },
+      );
+    } catch (error) {
+      if (!isDefinitiveRejection(error)) throw error;
+      // A definitive rejection cannot leave a new attach request running.
+      // Provider conflicts can also mean the domain was already attached.
+      const existingStatus = await observeBeforeMutation(domain);
+      if (!existingStatus.attached) throw new SafeDomainOperationFailure("Hosting rejected the domain connection. Check the domain and hosting setup, then retry.");
     }
   }
 
   let status = await getBloomWebsiteVercelStatus(domain);
+  if (!status.attached) throw new Error("Hosting attachment could not be confirmed.");
 
   /*
    * Vercel may require its own account-level TXT challenge
@@ -244,12 +258,14 @@ export async function addBloomWebsiteDomainToVercel(domain: string) {
           method: "POST",
         },
       );
-    } catch {
+    } catch (error) {
+      if (!isDefinitiveRejection(error)) throw error;
       // Keep returning the challenge/status so the UI can
       // show the exact provider TXT record still required.
     }
 
     status = await getBloomWebsiteVercelStatus(domain);
+    if (!status.attached) throw new Error("Hosting attachment could not be confirmed after verification.");
   }
 
   return status;
@@ -283,6 +299,15 @@ export async function getBloomWebsiteVercelStatus(
       )}`,
     );
   } catch (error) {
+    // A 404 may also refer to an inaccessible/missing project. Confirm the
+    // configured project is accessible before treating the hostname as absent.
+    if (!(error instanceof VercelHttpError) || error.status !== 404) throw error;
+    const project = await vercelFetch<{ id?: string; name?: string }>(
+      `/v9/projects/${encodeURIComponent(config.project)}`,
+    );
+    if (project.id !== config.project && project.name !== config.project) {
+      throw new Error("Bloom could not confirm the configured hosting project.");
+    }
     return {
       providerConfigured: true,
       attached: false,
@@ -298,6 +323,9 @@ export async function getBloomWebsiteVercelStatus(
     };
   }
 
+  if (projectDomain.name?.toLowerCase() !== domain.toLowerCase()) {
+    throw new Error("Hosting returned an unexpected domain record.");
+  }
   const domainConfig = await vercelFetch<VercelDomainConfig>(
     `/v6/domains/${encodeURIComponent(
       domain,
@@ -335,7 +363,7 @@ export async function removeBloomWebsiteDomainFromVercel(domain: string) {
     };
   }
 
-  const current = await getBloomWebsiteVercelStatus(domain);
+  const current = await observeBeforeMutation(domain);
 
   if (!current.attached) {
     return {
@@ -345,14 +373,15 @@ export async function removeBloomWebsiteDomainFromVercel(domain: string) {
     };
   }
 
-  await vercelFetch<Record<string, never>>(
-    `/v9/projects/${encodeURIComponent(
-      config.project,
-    )}/domains/${encodeURIComponent(domain)}`,
-    {
-      method: "DELETE",
-    },
-  );
+  try {
+    await vercelFetch<Record<string, never>>(
+      `/v9/projects/${encodeURIComponent(config.project)}/domains/${encodeURIComponent(domain)}`,
+      { method: "DELETE" },
+    );
+  } catch (error) {
+    if (!isDefinitiveRejection(error)) throw error;
+    throw new SafeDomainOperationFailure("Hosting rejected the domain removal. Check hosting setup and retry.");
+  }
 
   const after = await getBloomWebsiteVercelStatus(domain);
 

@@ -1,6 +1,9 @@
+import { randomUUID } from "node:crypto";
 import authOptions from "@/lib/auth";
+import { buildDomainOperationClaim, claimedDomainFilter, domainEvidenceFilter, finishDomainOperation, DOMAIN_OPERATION_MESSAGE } from "@/lib/bloom-websites/launchSafetyPolicy";
 import {
   addBloomWebsiteDomainToVercel,
+  SafeDomainOperationFailure,
   getBloomWebsiteVercelStatus,
 } from "@/lib/bloom-websites/vercel-domain-provisioning";
 import { connectToDB } from "@/lib/mongoose";
@@ -71,31 +74,30 @@ async function getWebsite(shopId: string) {
   return BloomWebsite.findOne({
     shop: shopId,
   }).select(
-    "_id customDomain domainVerified domainRoutingReady domainRoutingVerifiedAt",
+    "_id customDomain domainVerified domainVerificationToken domainRoutingReady domainRoutingVerifiedAt domainRevision domainOperationId",
   );
 }
 
 async function persistRoutingStatus(
-  website: Awaited<ReturnType<typeof getWebsite>>,
+  website: NonNullable<Awaited<ReturnType<typeof getWebsite>>>,
+  shopId: string,
+  customDomain: string,
   routingReady: boolean,
+  operationId?: string,
 ) {
-  if (!website) {
-    return;
-  }
-
-  const wasReady = Boolean(website.domainRoutingReady);
-
-  website.domainRoutingReady = routingReady;
-
-  if (routingReady) {
-    if (!wasReady || !website.domainRoutingVerifiedAt) {
-      website.domainRoutingVerifiedAt = new Date();
-    }
-  } else {
-    website.domainRoutingVerifiedAt = null;
-  }
-
-  await website.save();
+  const verifiedAt = routingReady ? new Date() : null;
+  const evidence = {
+    websiteId: website._id.toString(), shopId, customDomain,
+    verificationToken: website.domainVerificationToken || "",
+    revision: website.domainRevision ?? null,
+  };
+  const filter = operationId ? claimedDomainFilter(evidence, operationId) : domainEvidenceFilter(evidence);
+  const fields = { domainRoutingReady: routingReady, domainRoutingVerifiedAt: verifiedAt };
+  const result = await BloomWebsite.updateOne(
+    { ...filter, domainVerified: true },
+    operationId ? finishDomainOperation(fields) : { $set: fields },
+  );
+  return { saved: result.matchedCount === 1, verifiedAt };
 }
 
 export async function GET() {
@@ -115,6 +117,9 @@ export async function GET() {
       );
     }
 
+    if (website.domainOperationId) {
+      return NextResponse.json({ error: DOMAIN_OPERATION_MESSAGE }, { status: 409 });
+    }
     const customDomain = website.customDomain?.trim().toLowerCase() || "";
 
     if (!customDomain) {
@@ -134,7 +139,7 @@ export async function GET() {
       });
     }
 
-    if (!website.domainVerified) {
+    if (!website.domainVerified || !website.domainVerificationToken) {
       return NextResponse.json({
         success: true,
         ownershipVerified: false,
@@ -154,14 +159,16 @@ export async function GET() {
 
     const status = await getBloomWebsiteVercelStatus(customDomain);
 
-    await persistRoutingStatus(website, status.routingReady);
+    const persisted = await persistRoutingStatus(website, auth.shopId, customDomain, status.routingReady);
+    if (!persisted.saved) {
+      return NextResponse.json({ error: "The domain changed during routing verification. Refresh and try again." }, { status: 409 });
+    }
 
     return NextResponse.json({
       success: true,
       ownershipVerified: true,
       routing: status,
-      routingVerifiedAt:
-        website.domainRoutingVerifiedAt?.toISOString?.() || null,
+      routingVerifiedAt: persisted.verifiedAt?.toISOString() || null,
     });
   } catch (error) {
     console.error("Failed to load BloomWebsite routing status:", error);
@@ -195,6 +202,9 @@ export async function POST() {
       );
     }
 
+    if (website.domainOperationId) {
+      return NextResponse.json({ error: DOMAIN_OPERATION_MESSAGE }, { status: 409 });
+    }
     const customDomain = website.customDomain?.trim().toLowerCase() || "";
 
     if (!customDomain) {
@@ -204,7 +214,7 @@ export async function POST() {
       );
     }
 
-    if (!website.domainVerified) {
+    if (!website.domainVerified || !website.domainVerificationToken) {
       return NextResponse.json(
         {
           error:
@@ -214,16 +224,41 @@ export async function POST() {
       );
     }
 
-    const status = await addBloomWebsiteDomainToVercel(customDomain);
-
-    await persistRoutingStatus(website, status.routingReady);
+    const operationId = randomUUID();
+    const claim = buildDomainOperationClaim({
+      websiteId: website._id.toString(), shopId: auth.shopId, customDomain,
+      verificationToken: website.domainVerificationToken, revision: website.domainRevision ?? null,
+    }, operationId, "attach", new Date());
+    const acquired = await BloomWebsite.updateOne(claim.filter, claim.update);
+    if (acquired.matchedCount !== 1) {
+      return NextResponse.json({ error: DOMAIN_OPERATION_MESSAGE }, { status: 409 });
+    }
+    // Pending claims are intentionally retained when the external outcome
+    // is uncertain. They cannot be expired while the provider may act.
+    let status;
+    try {
+      status = await addBloomWebsiteDomainToVercel(customDomain);
+    } catch (error) {
+      if (error instanceof SafeDomainOperationFailure) {
+        const released = await BloomWebsite.updateOne(claimedDomainFilter({
+          websiteId: website._id.toString(), shopId: auth.shopId, customDomain,
+          verificationToken: website.domainVerificationToken, revision: website.domainRevision ?? null,
+        }, operationId), finishDomainOperation());
+        return NextResponse.json({ error: released.matchedCount === 1 ? error.message : DOMAIN_OPERATION_MESSAGE }, { status: 409 });
+      }
+      console.error("BloomWebsite domain attachment requires review:", error);
+      return NextResponse.json({ error: DOMAIN_OPERATION_MESSAGE }, { status: 409 });
+    }
+    const persisted = await persistRoutingStatus(website, auth.shopId, customDomain, status.routingReady, operationId);
+    if (!persisted.saved) {
+      return NextResponse.json({ error: "The domain changed during routing verification. Refresh and try again." }, { status: 409 });
+    }
 
     return NextResponse.json({
       success: true,
       ownershipVerified: true,
       routing: status,
-      routingVerifiedAt:
-        website.domainRoutingVerifiedAt?.toISOString?.() || null,
+      routingVerifiedAt: persisted.verifiedAt?.toISOString() || null,
     });
   } catch (error) {
     console.error("Failed to provision BloomWebsite domain routing:", error);

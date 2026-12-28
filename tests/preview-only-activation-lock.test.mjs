@@ -1,17 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { areNewBloomWebsiteActivationsPaused } from "../src/lib/prelaunchHold.ts";
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 test('new website activations default paused in all environments and can be explicitly opened', () => {
- const s=read('src/lib/prelaunchHold.ts');
- assert.match(s, /if \(value === "true"\) return true;/);
- assert.match(s, /if \(value === "false"\) return false;/);
- assert.match(s, /return true;/);
- assert.doesNotMatch(s, /return process\.env\.NODE_ENV === "production"/);
+ for (const NODE_ENV of ["development","production","test"]) {
+  for (const flag of [undefined,"","bad","true"," TRUE "]) {
+   assert.equal(areNewBloomWebsiteActivationsPaused({NODE_ENV,BLOOM_NEW_WEBSITE_ACTIVATIONS:flag}),true);
+  }
+  assert.equal(areNewBloomWebsiteActivationsPaused({NODE_ENV,BLOOM_NEW_WEBSITE_ACTIVATIONS:"false"}),false);
+ }
 });
 test('website billing server refuses new checkout before Stripe session creation', () => {
  const s=read('src/app/api/websites/billing/checkout/route.ts');
- assert.ok(s.indexOf('if (areNewBloomWebsiteActivationsPaused())') < s.indexOf('stripe.checkout.sessions.create'));
+ const gate=s.indexOf('if (areNewBloomWebsiteActivationsPaused())'), create=s.indexOf('stripe.checkout.sessions.create');
+ assert.ok(gate>=0 && create>gate);
  assert.match(s, /WEBSITE_ACTIVATION_PAUSED/);
 });
 test('new publishing is blocked server-side but existing paused websites can resume', () => {

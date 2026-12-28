@@ -76,7 +76,10 @@ test('admin page independently checks session, database role and tracked session
  assert.match(page,/await getAdminSession\(\)/);
  assert.match(page,/Shop\.exists\(\{ _id: userId, role: "admin" \}\)/);
  assert.match(page,/ShopSession\.exists\(\{ shopId: userId, sessionId: session\.user\.sessionId, expiresAt: \{ \$gt: new Date\(\) \} \}\)/);
- assert.ok(page.indexOf('if (!authorized) redirect')<page.indexOf('await readCommerceOperations(view, page)'));
+ const auth=page.indexOf('if (!authorized) redirect');
+ const report=page.indexOf('readCommerceOperations(view, page).catch');
+ const health=page.indexOf('readRecoveryJobHealth().catch');
+ assert.ok(auth>=0 && report>auth && health>auth);
  assert.match(page,/Unavailable data does not mean there are no issues/);
 });
 test('admin report never invokes payment, resend or recovery mutations and uses bounded queries',()=>{

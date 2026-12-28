@@ -2,8 +2,9 @@ import { randomBytes } from "crypto";
 import { resolveTxt } from "dns/promises";
 
 import authOptions from "@/lib/auth";
+import { buildDomainOperationClaim, claimedDomainFilter, domainEvidenceFilter, finishDomainOperation, DOMAIN_OPERATION_MESSAGE, type DomainSnapshot } from "@/lib/bloom-websites/launchSafetyPolicy";
 import { connectToDB } from "@/lib/mongoose";
-import { removeBloomWebsiteDomainFromVercel } from "@/lib/bloom-websites/vercel-domain-provisioning";
+import { isVercelDomainProvisioningConfigured, removeBloomWebsiteDomainFromVercel, SafeDomainOperationFailure } from "@/lib/bloom-websites/vercel-domain-provisioning";
 import BloomWebsite from "@/models/BloomWebsite";
 import Shop from "@/models/Shop";
 import { getServerSession } from "next-auth";
@@ -125,388 +126,161 @@ async function getSessionShop(): Promise<
   };
 }
 
+const DOMAIN_FIELDS = "_id status customDomain domainVerified domainVerificationToken domainVerifiedAt domainRoutingReady domainRoutingVerifiedAt domainRevision domainOperationId";
+
+type DomainDocument = {
+  _id: { toString(): string };
+  customDomain?: string;
+  domainVerificationToken?: string;
+  domainRevision?: string | null;
+  domainVerified?: boolean;
+  domainVerifiedAt?: Date | null;
+  status?: string;
+};
+
+function operationConflict(message = DOMAIN_OPERATION_MESSAGE) {
+  return NextResponse.json({ error: message }, { status: 409 });
+}
+
+function snapshot(website: DomainDocument, shopId: string): DomainSnapshot {
+  return {
+    websiteId: website._id.toString(), shopId,
+    customDomain: website.customDomain || "",
+    verificationToken: website.domainVerificationToken || "",
+    revision: website.domainRevision ?? null,
+  };
+}
+
+async function ensureVerificationToken(website: DomainDocument, shopId: string) {
+  if (website.domainVerificationToken) return website.domainVerificationToken;
+  // Legacy live records without a token must be reviewed, not reset by GET.
+  if (website.status === "live") return null;
+  const token = createVerificationToken();
+  const saved = await BloomWebsite.updateOne(
+    { ...domainEvidenceFilter(snapshot(website, shopId)), status: { $in: ["preview", "paused"] } },
+    { $set: { domainVerificationToken: token, domainVerified: false, domainVerifiedAt: null, domainRoutingReady: false, domainRoutingVerifiedAt: null } },
+  );
+  return saved.matchedCount === 1 ? token : null;
+}
+
+function domainResponse(website: DomainDocument, customDomain: string, token: string | null) {
+  return NextResponse.json({ success: true, website: {
+    id: website._id.toString(), customDomain,
+    domainVerified: Boolean(token && website.domainVerificationToken && website.domainVerified),
+    domainVerifiedAt: token && website.domainVerificationToken ? website.domainVerifiedAt ?? null : null,
+    verification: token ? getVerificationRecord(customDomain, token) : null,
+  } });
+}
+
 export async function GET() {
   try {
     const auth = await getSessionShop();
-
-    if ("response" in auth) {
-      return auth.response;
-    }
-
-    const website = await BloomWebsite.findOne({
-      shop: auth.shopId,
-    }).select(
-      "_id status customDomain domainVerified domainVerificationToken domainVerifiedAt domainRoutingReady domainRoutingVerifiedAt",
-    );
-
-    if (!website) {
-      return NextResponse.json(
-        { error: "BloomWebsite not found." },
-        { status: 404 },
-      );
-    }
-
-    const customDomain = normalizeDomain(website.customDomain);
-
-    if (!customDomain) {
-      return NextResponse.json({
-        success: true,
-        website: {
-          id: website._id.toString(),
-          customDomain: "",
-          domainVerified: false,
-          domainVerifiedAt: null,
-          verification: null,
-        },
-      });
-    }
-
-    if (!website.domainVerificationToken) {
-      website.domainVerificationToken = createVerificationToken();
-      website.domainVerified = false;
-      website.domainVerifiedAt = null;
-      await website.save();
-    }
-
-    return NextResponse.json({
-      success: true,
-      website: {
-        id: website._id.toString(),
-        customDomain,
-        domainVerified: Boolean(website.domainVerified),
-        domainVerifiedAt: website.domainVerifiedAt ?? null,
-        verification: getVerificationRecord(
-          customDomain,
-          website.domainVerificationToken,
-        ),
-      },
-    });
+    if ("response" in auth) return auth.response;
+    const website = await BloomWebsite.findOne({ shop: auth.shopId }).select(DOMAIN_FIELDS);
+    if (!website) return NextResponse.json({ error: "BloomWebsite not found." }, { status: 404 });
+    if (website.domainOperationId) return operationConflict();
+    const domain = normalizeDomain(website.customDomain);
+    if (!domain) return domainResponse(website, "", null);
+    const token = await ensureVerificationToken(website, auth.shopId);
+    if (!token) return operationConflict();
+    return domainResponse(website, domain, token);
   } catch (error) {
     console.error("Failed to load BloomWebsite domain:", error);
-
-    return NextResponse.json(
-      { error: "Failed to load your website domain." },
-      { status: 500 },
-    );
+    return NextResponse.json({ error: "Failed to load your website domain." }, { status: 500 });
   }
 }
 
-type UpdateDomainBody = {
-  customDomain?: unknown;
-};
+/** Hold the old hostname in the unique index until the provider confirms
+ * detachment. Never roll a prior verification/routing snapshot back into a
+ * newer website. An uncertain provider outcome retains the durable claim. */
+async function changeDomain(website: DomainDocument, shopId: string, customDomain: string) {
+  if (website.status === "live") return operationConflict("Pause your BloomWebsite before changing or removing its public domain.");
+  const prior = snapshot(website, shopId);
+  if (prior.customDomain && !isVercelDomainProvisioningConfigured()) {
+    return operationConflict("Bloom hosting is not configured to safely detach the existing domain. Contact support.");
+  }
+  const operationId = createVerificationToken();
+  const claim = buildDomainOperationClaim(prior, operationId, customDomain ? "replace" : "remove", new Date());
+  const acquired = await BloomWebsite.updateOne(claim.filter, claim.update);
+  if (acquired.matchedCount !== 1) return operationConflict();
+  const owned = claimedDomainFilter(prior, operationId);
+
+  if (prior.customDomain) {
+    try {
+      const detached = await removeBloomWebsiteDomainFromVercel(prior.customDomain);
+      if (!detached.removed) throw new Error(detached.message);
+    } catch (error) {
+      if (error instanceof SafeDomainOperationFailure) {
+        const released = await BloomWebsite.updateOne(owned, finishDomainOperation());
+        return operationConflict(released.matchedCount === 1 ? error.message : DOMAIN_OPERATION_MESSAGE);
+      }
+      // Do not release on an uncertain outcome. The provider may still be
+      // processing the removal. The old hostname remains reserved.
+      console.error("BloomWebsite domain detachment requires review:", error);
+      return operationConflict();
+    }
+  }
+
+  const verificationToken = customDomain ? createVerificationToken() : "";
+  try {
+    const saved = await BloomWebsite.updateOne(owned, finishDomainOperation({
+      customDomain, domainVerificationToken: verificationToken,
+      domainVerified: false, domainVerifiedAt: null,
+      domainRoutingReady: false, domainRoutingVerifiedAt: null,
+    }), { runValidators: true });
+    if (saved.matchedCount !== 1) return operationConflict();
+  } catch (error) {
+    if (!isDuplicateKeyError(error)) throw error;
+    // Another website won the new domain while the old one was still
+    // reserved. Detachment completed; keep the old hostname but do NOT
+    // restore routing-ready, since the old hosting connection was removed.
+    const released = await BloomWebsite.updateOne(owned, finishDomainOperation());
+    if (released.matchedCount !== 1) return operationConflict();
+    return operationConflict(prior.customDomain
+      ? "That domain was connected to another BloomWebsite. Your previous domain is still saved, but hosting must be reconnected before publishing."
+      : "That domain is already connected to another BloomWebsite.");
+  }
+  return domainResponse({ _id: website._id, domainVerified: false, domainVerifiedAt: null, domainVerificationToken: verificationToken }, customDomain, verificationToken || null);
+}
 
 export async function PATCH(request: Request) {
   try {
     const auth = await getSessionShop();
-
-    if ("response" in auth) {
-      return auth.response;
+    if ("response" in auth) return auth.response;
+    const body = await request.json().catch(() => null);
+    const customDomain = normalizeDomain(body?.customDomain);
+    if (!isValidDomain(customDomain)) return NextResponse.json({ error: "Enter a valid domain such as flowershop.com or www.flowershop.com." }, { status: 400 });
+    const website = await BloomWebsite.findOne({ shop: auth.shopId }).select(DOMAIN_FIELDS);
+    if (!website) return NextResponse.json({ error: "BloomWebsite not found." }, { status: 404 });
+    if (website.domainOperationId) return operationConflict();
+    if (normalizeDomain(website.customDomain) === customDomain) {
+      const token = await ensureVerificationToken(website, auth.shopId);
+      if (!token) return operationConflict();
+      return domainResponse(website, customDomain, token);
     }
-
-    const body = (await request.json()) as UpdateDomainBody;
-    const customDomain = normalizeDomain(body.customDomain);
-
-    if (!isValidDomain(customDomain)) {
-      return NextResponse.json(
-        {
-          error:
-            "Enter a valid domain such as flowershop.com or www.flowershop.com.",
-        },
-        { status: 400 },
-      );
+    // Friendly early conflict check; the unique index remains authoritative.
+    if (await BloomWebsite.exists({ _id: { $ne: website._id }, customDomain })) {
+      return operationConflict("That domain is already connected to another BloomWebsite.");
     }
-
-    const website = await BloomWebsite.findOne({
-      shop: auth.shopId,
-    }).select(
-      "_id status customDomain domainVerified domainVerificationToken domainVerifiedAt domainRoutingReady domainRoutingVerifiedAt",
-    );
-
-    if (!website) {
-      return NextResponse.json(
-        { error: "BloomWebsite not found." },
-        { status: 404 },
-      );
-    }
-
-    const existingDomain = normalizeDomain(website.customDomain);
-    const domainChanged = existingDomain !== customDomain;
-
-    if (domainChanged && website.status === "live") {
-      return NextResponse.json(
-        {
-          error:
-            "Pause your BloomWebsite before changing its public domain.",
-        },
-        { status: 409 },
-      );
-    }
-
-    /*
-     * This lookup gives the florist a friendly error before the
-     * write. The database unique index is still authoritative,
-     * because two shops can race between this lookup and update.
-     */
-    const conflictingWebsite = await BloomWebsite.findOne({
-      _id: { $ne: website._id },
-      customDomain,
-    })
-      .select("_id")
-      .lean();
-
-    if (conflictingWebsite) {
-      return NextResponse.json(
-        {
-          error:
-            "That domain is already connected to another BloomWebsite.",
-        },
-        { status: 409 },
-      );
-    }
-
-    if (!domainChanged) {
-      if (!website.domainVerificationToken) {
-        website.domainVerificationToken = createVerificationToken();
-        website.domainVerified = false;
-        website.domainVerifiedAt = null;
-        await website.save();
-      }
-
-      return NextResponse.json({
-        success: true,
-        website: {
-          id: website._id.toString(),
-          customDomain,
-          domainVerified: Boolean(website.domainVerified),
-          domainVerifiedAt: website.domainVerifiedAt ?? null,
-          verification: getVerificationRecord(
-            customDomain,
-            website.domainVerificationToken,
-          ),
-        },
-      });
-    }
-
-    const previousState = {
-      customDomain: existingDomain,
-      domainVerified: Boolean(website.domainVerified),
-      domainVerificationToken: website.domainVerificationToken || "",
-      domainVerifiedAt: website.domainVerifiedAt ?? null,
-      domainRoutingReady: Boolean(website.domainRoutingReady),
-      domainRoutingVerifiedAt: website.domainRoutingVerifiedAt ?? null,
-    };
-
-    const nextVerificationToken = createVerificationToken();
-
-    let updatedWebsite;
-
-    try {
-      /*
-       * Reserve the new hostname in MongoDB before changing any
-       * external hosting state. The unique partial index makes
-       * this write race-safe across shops.
-       */
-      updatedWebsite = await BloomWebsite.findOneAndUpdate(
-        {
-          _id: website._id,
-          shop: auth.shopId,
-          status: { $ne: "live" },
-          customDomain: website.customDomain,
-        },
-        {
-          $set: {
-            customDomain,
-            domainVerified: false,
-            domainVerificationToken: nextVerificationToken,
-            domainVerifiedAt: null,
-            domainRoutingReady: false,
-            domainRoutingVerifiedAt: null,
-          },
-        },
-        {
-          new: true,
-          runValidators: true,
-        },
-      ).select(
-        "_id customDomain domainVerified domainVerificationToken domainVerifiedAt",
-      );
-    } catch (error) {
-      if (isDuplicateKeyError(error)) {
-        return NextResponse.json(
-          {
-            error:
-              "That domain is already connected to another BloomWebsite.",
-          },
-          { status: 409 },
-        );
-      }
-
-      throw error;
-    }
-
-    if (!updatedWebsite) {
-      return NextResponse.json(
-        {
-          error:
-            "The website changed before Bloom could save this domain. Refresh and try again.",
-        },
-        { status: 409 },
-      );
-    }
-
-    if (existingDomain) {
-      try {
-        const detachResult =
-          await removeBloomWebsiteDomainFromVercel(existingDomain);
-
-        if (!detachResult.removed) {
-          throw new Error(detachResult.message);
-        }
-      } catch (error) {
-        await BloomWebsite.updateOne(
-          {
-            _id: website._id,
-            shop: auth.shopId,
-            customDomain,
-          },
-          {
-            $set: previousState,
-          },
-        );
-
-        console.error(
-          "Failed to detach previous BloomWebsite domain:",
-          error,
-        );
-
-        return NextResponse.json(
-          {
-            error:
-              "Bloom could not safely detach the existing domain from hosting, so the domain change was cancelled. Try again shortly.",
-          },
-          { status: 409 },
-        );
-      }
-    }
-
-    return NextResponse.json({
-      success: true,
-      website: {
-        id: updatedWebsite._id.toString(),
-        customDomain: updatedWebsite.customDomain || "",
-        domainVerified: false,
-        domainVerifiedAt: null,
-        verification: getVerificationRecord(
-          customDomain,
-          updatedWebsite.domainVerificationToken,
-        ),
-      },
-    });
+    return await changeDomain(website, auth.shopId, customDomain);
   } catch (error) {
-    if (isDuplicateKeyError(error)) {
-      return NextResponse.json(
-        {
-          error:
-            "That domain is already connected to another BloomWebsite.",
-        },
-        { status: 409 },
-      );
-    }
-
     console.error("Failed to update BloomWebsite domain:", error);
-
-    return NextResponse.json(
-      { error: "Failed to save your website domain." },
-      { status: 500 },
-    );
+    return NextResponse.json({ error: "Failed to save your website domain." }, { status: 500 });
   }
 }
 
 export async function DELETE() {
   try {
     const auth = await getSessionShop();
-
-    if ("response" in auth) {
-      return auth.response;
-    }
-
-    const website = await BloomWebsite.findOne({
-      shop: auth.shopId,
-    }).select(
-      "_id status customDomain domainVerified domainVerificationToken domainVerifiedAt domainRoutingReady domainRoutingVerifiedAt",
-    );
-
-    if (!website) {
-      return NextResponse.json(
-        { error: "BloomWebsite not found." },
-        { status: 404 },
-      );
-    }
-
-    const existingDomain = normalizeDomain(website.customDomain);
-
-    if (!existingDomain) {
-      return NextResponse.json({
-        success: true,
-        website: {
-          id: website._id.toString(),
-          customDomain: "",
-          domainVerified: false,
-          domainVerifiedAt: null,
-          verification: null,
-        },
-      });
-    }
-
-    if (website.status === "live") {
-      return NextResponse.json(
-        {
-          error:
-            "Pause your BloomWebsite before removing its public domain.",
-        },
-        { status: 409 },
-      );
-    }
-
-    const detachResult =
-      await removeBloomWebsiteDomainFromVercel(existingDomain);
-
-    if (!detachResult.removed) {
-      return NextResponse.json(
-        {
-          error:
-            "Bloom could not safely detach this domain from hosting. Try again after the hosting connection is available.",
-        },
-        { status: 409 },
-      );
-    }
-
-    website.customDomain = "";
-    website.domainVerified = false;
-    website.domainVerificationToken = "";
-    website.domainVerifiedAt = null;
-    website.domainRoutingReady = false;
-    website.domainRoutingVerifiedAt = null;
-
-    await website.save();
-
-    return NextResponse.json({
-      success: true,
-      website: {
-        id: website._id.toString(),
-        customDomain: "",
-        domainVerified: false,
-        domainVerifiedAt: null,
-        verification: null,
-      },
-    });
+    if ("response" in auth) return auth.response;
+    const website = await BloomWebsite.findOne({ shop: auth.shopId }).select(DOMAIN_FIELDS);
+    if (!website) return NextResponse.json({ error: "BloomWebsite not found." }, { status: 404 });
+    if (website.domainOperationId) return operationConflict();
+    if (!normalizeDomain(website.customDomain)) return domainResponse(website, "", null);
+    return await changeDomain(website, auth.shopId, "");
   } catch (error) {
     console.error("Failed to remove BloomWebsite domain:", error);
-
-    return NextResponse.json(
-      { error: "Failed to remove your website domain." },
-      { status: 500 },
-    );
+    return NextResponse.json({ error: "Failed to remove your website domain." }, { status: 500 });
   }
 }
 
@@ -521,7 +295,7 @@ export async function POST() {
     const website = await BloomWebsite.findOne({
       shop: auth.shopId,
     }).select(
-      "_id status customDomain domainVerified domainVerificationToken domainVerifiedAt domainRoutingReady domainRoutingVerifiedAt",
+      DOMAIN_FIELDS,
     );
 
     if (!website) {
@@ -531,6 +305,7 @@ export async function POST() {
       );
     }
 
+    if (website.domainOperationId) return operationConflict();
     const customDomain = normalizeDomain(website.customDomain);
 
     if (!customDomain) {
@@ -540,17 +315,9 @@ export async function POST() {
       );
     }
 
-    if (!website.domainVerificationToken) {
-      website.domainVerificationToken = createVerificationToken();
-      website.domainVerified = false;
-      website.domainVerifiedAt = null;
-      await website.save();
-    }
-
-    const verification = getVerificationRecord(
-      customDomain,
-      website.domainVerificationToken,
-    );
+    const token = await ensureVerificationToken(website, auth.shopId);
+    if (!token) return operationConflict();
+    const verification = getVerificationRecord(customDomain, token);
 
     let records: string[][];
 
@@ -594,10 +361,18 @@ export async function POST() {
       );
     }
 
-    website.domainVerified = true;
-    website.domainVerifiedAt = new Date();
+    const verifiedAt = new Date();
+    const saved = await BloomWebsite.updateOne(
+      domainEvidenceFilter({
+        websiteId: website._id.toString(), shopId: auth.shopId, customDomain,
+        verificationToken: token, revision: website.domainRevision ?? null,
+      }),
+      { $set: { domainVerified: true, domainVerifiedAt: verifiedAt } },
+    );
 
-    await website.save();
+    if (saved.matchedCount !== 1) {
+      return NextResponse.json({ error: "The domain or verification record changed. Refresh and verify the current domain." }, { status: 409 });
+    }
 
     return NextResponse.json({
       success: true,
@@ -606,7 +381,7 @@ export async function POST() {
         id: website._id.toString(),
         customDomain,
         domainVerified: true,
-        domainVerifiedAt: website.domainVerifiedAt,
+        domainVerifiedAt: verifiedAt,
         verification,
       },
     });

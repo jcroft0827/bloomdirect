@@ -7,6 +7,8 @@ import {
   Sparkles,
 } from "lucide-react";
 import { useState } from "react";
+import { useRouter } from "next/navigation";
+import type { BloomWebsiteCheckoutQuote } from "@/lib/bloom-websites/billing/plans";
 import toast from "react-hot-toast";
 
 type BillingPeriod = "monthly" | "annual";
@@ -16,21 +18,36 @@ type BillingState = {
   billingPeriod: BillingPeriod | null;
   cancelAtPeriodEnd: boolean;
   hasAccess: boolean;
+  hasSubscription?: boolean;
+  introOfferUsed?: boolean;
 };
+
+function dollars(cents: number) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency", currency: "USD", maximumFractionDigits: 0,
+  }).format(cents / 100);
+}
 
 export default function BloomWebsiteBillingCard({
   websiteId,
   billing,
+  monthlyQuote,
+  annualQuote,
   activationsPaused = false,
 }: {
   websiteId: string;
   activationsPaused?: boolean;
   billing: BillingState;
+  monthlyQuote: BloomWebsiteCheckoutQuote;
+  annualQuote: BloomWebsiteCheckoutQuote;
 }) {
+  const router = useRouter();
   const [billingPeriod, setBillingPeriod] =
     useState<BillingPeriod>("monthly");
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [portalLoading, setPortalLoading] = useState(false);
+  const selectedQuote = billingPeriod === "annual" ? annualQuote : monthlyQuote;
+  const introAnnual = annualQuote.discountCents > 0;
 
   async function startCheckout() {
     if (activationsPaused) {
@@ -50,6 +67,9 @@ export default function BloomWebsiteBillingCard({
           body: JSON.stringify({
             websiteId,
             billingPeriod,
+            expectedQuoteId: selectedQuote.id,
+            expectedFirstChargeCents: selectedQuote.firstChargeCents,
+            expectedRenewalCents: selectedQuote.renewalCents,
           }),
         },
       );
@@ -57,6 +77,7 @@ export default function BloomWebsiteBillingCard({
       const data = await response.json().catch(() => null);
 
       if (!response.ok) {
+        if (data?.code === "BILLING_QUOTE_CHANGED") router.refresh();
         throw new Error(
           data?.error ||
             "Unable to start BloomWebsites checkout.",
@@ -146,8 +167,8 @@ export default function BloomWebsiteBillingCard({
               </h2>
               <p className="mt-2 text-sm leading-6 text-gray-600">
                 {billing.billingPeriod === "annual"
-                  ? "$1,349/year"
-                  : "$129/month"}{" "}
+                  ? `${dollars(annualQuote.renewalCents)}/year${billing.introOfferUsed ? " regular renewal" : ""}`
+                  : `${dollars(monthlyQuote.renewalCents)}/month`}{" "}
                 · $0 Bloom order fees.
               </p>
 
@@ -242,7 +263,7 @@ export default function BloomWebsiteBillingCard({
           {billingPeriod === "monthly" ? (
             <>
               <p className="text-5xl font-black tracking-tight text-gray-950">
-                $129
+                {dollars(monthlyQuote.firstChargeCents)}
               </p>
               <p className="mt-1 font-bold text-gray-500">
                 per month
@@ -251,14 +272,28 @@ export default function BloomWebsiteBillingCard({
           ) : (
             <>
               <p className="text-5xl font-black tracking-tight text-gray-950">
-                $1,349
+                {dollars(annualQuote.firstChargeCents)}
               </p>
               <p className="mt-1 font-bold text-gray-500">
-                per year
+                {introAnnual ? "for your first year" : "per year"}
               </p>
-              <p className="mt-2 text-sm font-black text-emerald-700">
-                Save $199 compared with monthly billing.
-              </p>
+              {introAnnual ? (
+                <>
+                  <p className="mt-2 text-sm font-black text-emerald-700">
+                    Save {dollars(annualQuote.discountCents)} on your first annual subscription.
+                  </p>
+                  <p className="mt-2 text-sm font-bold text-gray-700">
+                    Renews at {dollars(annualQuote.renewalCents)}/year unless canceled.
+                  </p>
+                  <p className="mx-auto mt-2 max-w-md text-xs leading-5 text-gray-600">
+                    Launch offer for eligible first-time annual subscribers. Start checkout by February 14, 2027 (Eastern time); complete within your checkout session's one-hour validity. Applicable taxes may apply.
+                  </p>
+                </>
+              ) : (
+                <p className="mt-2 text-sm font-black text-emerald-700">
+                  Save {dollars(monthlyQuote.renewalCents * 12 - annualQuote.renewalCents)} compared with monthly billing.
+                </p>
+              )}
             </>
           )}
         </div>
@@ -301,13 +336,25 @@ export default function BloomWebsiteBillingCard({
             disabled={checkoutLoading}
             className="mx-auto mt-8 flex min-h-12 w-full max-w-md items-center justify-center gap-2 rounded-xl bg-purple-700 px-6 py-3 text-sm font-black text-white transition hover:bg-purple-800 disabled:opacity-50"
           >
-            {checkoutLoading ? "Opening Secure Checkout..." : billingPeriod === "annual" ? "Activate for $1,349/year" : "Activate for $129/month"}
+            {checkoutLoading ? "Opening Secure Checkout..." : billingPeriod === "annual"
+              ? `Activate for ${dollars(selectedQuote.firstChargeCents)}${introAnnual ? " first year" : "/year"}`
+              : `Activate for ${dollars(selectedQuote.firstChargeCents)}/month`}
+          </button>
+        )}
+
+        {billing.hasSubscription && (
+          <button
+            type="button"
+            onClick={openPortal}
+            disabled={portalLoading}
+            className="mx-auto mt-3 flex min-h-11 w-full max-w-md items-center justify-center gap-2 rounded-xl border border-gray-300 bg-white px-5 py-3 text-sm font-black text-gray-700 disabled:opacity-50"
+          >
+            {portalLoading ? "Opening Billing..." : "Manage Existing Billing"}
           </button>
         )}
 
         <p className="mt-3 text-center text-xs leading-5 text-gray-500">
-          $0 setup fee · $0 Bloom order fee · Payment processor fees
-          still apply to customer card payments.
+          $0 setup fee · $0 Bloom order fee · Applicable subscription taxes and customer card payment processor fees may apply.
         </p>
       </div>
     </section>

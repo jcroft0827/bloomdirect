@@ -1,3 +1,5 @@
+import { monitorRecoveryJob } from "@/lib/bloom-websites/operations/monitorRecoveryJob";
+import { summarizeCommerceRun } from "@/lib/bloom-websites/operations/recoveryJobHealthPolicy";
 import { runBloomWebsiteCommerceRecovery } from "@/lib/bloom-websites/payments/runBloomWebsiteCommerceRecovery";
 
 export const runtime = "nodejs";
@@ -31,10 +33,11 @@ async function run(request: Request) {
   }
 
   try {
-    const result = await runBloomWebsiteCommerceRecovery({
-      passes: 3,
-      batchSize: 25,
-    });
+    const result = await monitorRecoveryJob(
+      "commerce_recovery",
+      () => runBloomWebsiteCommerceRecovery({ passes: 3, batchSize: 25 }),
+      summarizeCommerceRun,
+    );
 
     return Response.json(result, {
       headers: {

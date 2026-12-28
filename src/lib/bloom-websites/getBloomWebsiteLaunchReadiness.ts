@@ -1,4 +1,5 @@
 import BloomWebsite from "@/models/BloomWebsite";
+import { stripeLaunchPaymentsReady } from "@/lib/bloom-websites/launchSafetyPolicy";
 import BloomWebsiteProduct from "@/models/BloomWebsiteProduct";
 import Shop from "@/models/Shop";
 import {
@@ -44,6 +45,7 @@ type WebsiteLean = {
   customDomain?: string;
   domainVerified?: boolean;
   domainRoutingReady?: boolean;
+  domainOperationId?: string | null;
   paymentSettings?: {
     enabled?: boolean;
     provider?: "stripe" | "fiserv";
@@ -168,7 +170,7 @@ export async function getBloomWebsiteLaunchReadiness({
       shop: shopId,
     })
       .select(
-        "_id siteName branding.primaryColor branding.accentColor pickupPolicy.enabled customDomain domainVerified domainRoutingReady paymentSettings billing",
+        "_id siteName branding.primaryColor branding.accentColor pickupPolicy.enabled customDomain domainVerified domainRoutingReady domainOperationId paymentSettings billing",
       )
       .lean<WebsiteLean | null>(),
 
@@ -209,7 +211,7 @@ export async function getBloomWebsiteLaunchReadiness({
   const domainReady = Boolean(
     hasText(website.customDomain) &&
       website.domainVerified &&
-      website.domainRoutingReady,
+      website.domainRoutingReady && !website.domainOperationId,
   );
 
   const selectedPaymentProvider =
@@ -232,7 +234,7 @@ export async function getBloomWebsiteLaunchReadiness({
     provider: selectedPaymentProvider,
   });
 
-  const paymentsReady = merchantReadiness.ready;
+  const paymentsReady = stripeLaunchPaymentsReady(website.paymentSettings?.provider, merchantReadiness.ready);
   const paymentsAvailable = selectedPaymentProvider === "stripe";
 
   const billingReady = bloomWebsiteSubscriptionHasAccess(
@@ -283,7 +285,9 @@ export async function getBloomWebsiteLaunchReadiness({
         ? "Stripe is connected and ready to accept customer payments and payouts."
         : selectedPaymentProvider === "fiserv"
           ? "Fiserv storefront processing is not activated yet. Select Stripe for the V1 launch path."
-          : website.paymentSettings?.enabled !== true
+          : website.paymentSettings?.provider !== "stripe"
+            ? "Select Stripe as your website payment processor before publishing."
+            : website.paymentSettings?.enabled !== true
             ? "Enable website payments and connect Stripe before publishing."
             : merchantReadiness.connection
               ? "Finish Stripe onboarding so charges, payouts, and account verification are all active."

@@ -1,12 +1,12 @@
 /** Prelaunch controls: public registration stays open by default. */
-export function isPrelaunchHoldEnabled(): boolean {
+export function isPrelaunchHoldEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   // Legacy emergency registration shutoff; explicitly opt in only.
-  return process.env.BLOOM_PRELAUNCH_HOLD?.trim().toLowerCase() === "true";
+  return env.BLOOM_PRELAUNCH_HOLD?.trim().toLowerCase() === "true";
 }
 
 /** New BloomWebsites activations remain paused in all environments until explicitly reopened. */
-export function areNewBloomWebsiteActivationsPaused(): boolean {
-  const value = process.env.BLOOM_NEW_WEBSITE_ACTIVATIONS?.trim().toLowerCase();
+export function areNewBloomWebsiteActivationsPaused(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.BLOOM_NEW_WEBSITE_ACTIVATIONS?.trim().toLowerCase();
   if (value === "true") return true;
   if (value === "false") return false;
   // Default closed in every environment so local verification matches production.

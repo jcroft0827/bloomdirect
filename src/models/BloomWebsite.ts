@@ -207,6 +207,24 @@ const bloomWebsiteSchema = new Schema(
         type: Date,
         default: null,
       },
+
+      // Durable claim, written before initiating a Stripe Checkout Session.
+      // Never expire an unknown provider outcome based on elapsed time alone.
+      pendingCheckoutId: { type: String, default: "" },
+      pendingCheckoutSessionId: { type: String, default: "" },
+      pendingCheckoutPeriod: {
+        type: String,
+        enum: ["monthly", "annual"],
+        default: null,
+      },
+      pendingCheckoutAt: { type: Date, default: null },
+      syncRevision: { type: String, default: "" },
+
+      // Launch promotion eligibility survives cancellation and resubscription.
+      pendingCheckoutQuoteId: { type: String, default: "" },
+      introOfferUnavailableAt: { type: Date, default: null },
+      introOfferRedeemedAt: { type: Date, default: null },
+      introOfferSubscriptionId: { type: String, default: "" },
     },
 
     // ===============================
@@ -1270,6 +1288,17 @@ const bloomWebsiteSchema = new Schema(
       type: Date,
       default: null,
     },
+
+    // Durable operation fence. No TTL or automatic takeover: a crashed
+    // provider request may still be running. Keep the hostname reserved.
+    domainRevision: { type: String, default: null },
+    domainOperationId: { type: String, default: null },
+    domainOperationKind: {
+      type: String,
+      enum: ["replace", "remove", "attach"],
+      default: null,
+    },
+    domainOperationStartedAt: { type: Date, default: null },
 
     // ===============================
     // WEBSITE SETTINGS

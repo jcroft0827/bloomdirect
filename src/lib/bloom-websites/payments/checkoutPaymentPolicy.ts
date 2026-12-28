@@ -93,3 +93,12 @@ export function isApprovedSandboxDatabase({ mongoUri, databaseName, connected }:
     return false;
   }
 }
+
+/** Time-window override for platform subscription testing only, never deployable. */
+export function isLocalIntroOfferTest(
+  databaseReady: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return databaseReady && isStripeTestCheckout(env) &&
+    env.BLOOMWEBSITES_TEST_INTRO_OFFER === "true";
+}

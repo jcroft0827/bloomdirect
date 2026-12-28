@@ -14,7 +14,7 @@ assert.match(src,/isPrelaunchHoldEnabled\(\)/);
 assert.match(src,/email: normalizedEmail, status: "sent", earlyAccessTokenHash: tokenHash/);
 assert.match(src,/earlyAccessExpiresAt: \{ \$gt: new Date\(\) \}/);
 });
-test('subscription checkout remains held while existing login is untouched',()=>{
-assert.match(read('src/app/api/websites/billing/checkout/route.ts'),/isPrelaunchHoldEnabled/);
-assert.match(read('src/app/api/billing/checkout/route.ts'),/isPrelaunchHoldEnabled/);
+test('website checkout has its own hold while existing GBD Pro subscription stays independent',()=>{
+assert.match(read('src/app/api/websites/billing/checkout/route.ts'),/areNewBloomWebsiteActivationsPaused/);
+assert.doesNotMatch(read('src/app/api/billing/checkout/route.ts'),/isPrelaunchHoldEnabled|areNewBloomWebsiteActivationsPaused/);
 });

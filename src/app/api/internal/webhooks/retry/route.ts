@@ -1,6 +1,8 @@
 // api/internal/webhooks/retry/route.ts
 
 import WebhookLog from "@/models/WebhookLog";
+import { monitorRecoveryJob } from "@/lib/bloom-websites/operations/monitorRecoveryJob";
+import { summarizeWebhookRun } from "@/lib/bloom-websites/operations/recoveryJobHealthPolicy";
 import { connectToDB } from "@/lib/mongoose";
 import { getNextRetryTime } from "@/lib/webhook-retry";
 import Shop from "@/models/Shop";
@@ -39,13 +41,25 @@ export async function GET(req: Request) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  try {
+    const result = await monitorRecoveryJob("webhook_retry", retryWebhooks, summarizeWebhookRun);
+    return Response.json(result, { headers: { "Cache-Control": "no-store" } });
+  } catch {
+    console.error("Webhook retry job failed.");
+    return Response.json({ success: false, error: "Webhook retry job failed." }, {
+      status: 500, headers: { "Cache-Control": "no-store" },
+    });
+  }
+}
+
+async function retryWebhooks() {
   await connectToDB();
 
   const now = new Date();
 
   const staleBefore = new Date(now.getTime() - 15 * 60 * 1000);
 
-  await WebhookLog.updateMany(
+  const stale = await WebhookLog.updateMany(
     {
       status: { $in: ["pending", "processing"] },
       updatedAt: { $lte: staleBefore },
@@ -67,6 +81,11 @@ export async function GET(req: Request) {
   })
     .sort({ nextRetryAt: 1 })
     .limit(50);
+
+  const counts = {
+    selected: failedLogs.length, claimed: 0, delivered: 0, failed: 0,
+    skippedInactive: 0, requeuedStale: stale.modifiedCount, dueRemaining: null as number | null,
+  };
 
   for (const log of failedLogs) {
     const claimedLog = await WebhookLog.findOneAndUpdate(
@@ -91,6 +110,7 @@ export async function GET(req: Request) {
       continue;
     }
 
+    counts.claimed += 1;
     try {
       const shop = await Shop.findById(claimedLog.shopId).select(
         "isPro isSuspended isArchived isMarkedSpam apiAccess.enabled",
@@ -111,6 +131,7 @@ export async function GET(req: Request) {
         claimedLog.lastAttemptAt = new Date();
 
         await claimedLog.save();
+        counts.skippedInactive += 1;
         continue;
       }
 
@@ -142,6 +163,7 @@ export async function GET(req: Request) {
       claimedLog.lastError = undefined;
 
       await claimedLog.save();
+      counts.delivered += 1;
     } catch (err: unknown) {
       claimedLog.attempts += 1;
       claimedLog.status = "failed";
@@ -154,18 +176,17 @@ export async function GET(req: Request) {
       }
 
       await claimedLog.save();
+      counts.failed += 1;
     }
   }
 
-  return Response.json(
-    {
-      success: true,
-      retried: failedLogs.length,
-    },
-    {
-      headers: {
-        "Cache-Control": "no-store",
-      },
-    },
-  );
+  // Observational backlog query; inability to count must not change the actual
+  // retry result. Only due, retryable failures are counted, not exhausted logs.
+  try {
+    counts.dueRemaining = await WebhookLog.countDocuments({
+      status: "failed", nextRetryAt: { $lte: new Date() }, attempts: { $lt: 6 },
+    }).maxTimeMS(3000);
+  } catch { /* Null means unknown, never zero. */ }
+
+  return { success: true, retried: failedLogs.length, counts };
 }

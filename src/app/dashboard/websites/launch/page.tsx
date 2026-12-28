@@ -1,6 +1,7 @@
 import { areNewBloomWebsiteActivationsPaused, WEBSITE_ACTIVATION_PAUSED_MESSAGE } from "@/lib/prelaunchHold";
 // src/app/dashboard/websites/launch/page.tsx
 
+import mongoose from "mongoose";
 import Link from "next/link";
 import { getServerSession } from "next-auth";
 import { redirect } from "next/navigation";
@@ -19,17 +20,20 @@ import {
 
 import authOptions from "@/lib/auth";
 import { connectToDB } from "@/lib/mongoose";
+import { hasPublishedHistory } from "@/lib/bloom-websites/launchSafetyPolicy";
 import { getBloomWebsiteLaunchReadiness } from "@/lib/bloom-websites/getBloomWebsiteLaunchReadiness";
 import BloomWebsiteLaunchActions from "@/components/websites/BloomWebsiteLaunchActions";
 import BloomWebsiteBillingCard from "@/components/websites/BloomWebsiteBillingCard";
 import {
   bloomWebsiteSubscriptionHasAccess,
+  bloomWebsiteCheckoutQuote,
 } from "@/lib/bloom-websites/billing/plans";
 import {
   isBloomWebsiteSubscription,
   syncBloomWebsiteSubscription,
 } from "@/lib/bloom-websites/billing/syncBloomWebsiteSubscription";
 import { stripe } from "@/lib/stripe/stripe";
+import { isApprovedSandboxDatabase, isLocalIntroOfferTest } from "@/lib/bloom-websites/payments/checkoutPaymentPolicy";
 import BloomWebsite from "@/models/BloomWebsite";
 
 type LaunchPageProps = {
@@ -50,6 +54,7 @@ type BloomWebsiteLean = {
   previewSlug: string;
   siteName: string;
   status: "preview" | "live" | "paused";
+  publishedAt?: Date | null;
   customDomain?: string;
   pauseReason?: "manual" | "billing" | "system" | null;
   billing?: {
@@ -59,6 +64,10 @@ type BloomWebsiteLean = {
     priceId?: string;
     billingPeriod?: "monthly" | "annual" | null;
     cancelAtPeriodEnd?: boolean;
+    startedAt?: Date | null;
+    introOfferUnavailableAt?: Date | null;
+    introOfferRedeemedAt?: Date | null;
+    introOfferSubscriptionId?: string;
   };
 };
 
@@ -155,7 +164,7 @@ export default async function WebsiteLaunchPage({
     shop: session.user.id,
   })
     .select(
-      "_id shop previewSlug siteName status pauseReason customDomain billing",
+      "_id shop previewSlug siteName status publishedAt pauseReason customDomain billing",
     )
     .lean()) as BloomWebsiteLean | null;
 
@@ -185,6 +194,7 @@ export default async function WebsiteLaunchPage({
           : checkoutSession.subscription?.id || "";
 
       if (
+        checkoutSession.status === "complete" &&
         metadata.product === "bloomwebsites" &&
         metadata.websiteId === website._id.toString() &&
         metadata.shopId === session.user.id &&
@@ -249,7 +259,7 @@ export default async function WebsiteLaunchPage({
     shop: session.user.id,
   })
     .select(
-      "_id shop previewSlug siteName status pauseReason customDomain billing",
+      "_id shop previewSlug siteName status publishedAt pauseReason customDomain billing",
     )
     .lean()) as BloomWebsiteLean | null;
 
@@ -265,6 +275,20 @@ export default async function WebsiteLaunchPage({
   if (!readiness) {
     redirect("/dashboard/websites");
   }
+
+  const introTestOverride = isLocalIntroOfferTest(isApprovedSandboxDatabase({
+    mongoUri: process.env.MONGODB_URI,
+    databaseName: mongoose.connection.name,
+    connected: mongoose.connection.readyState === 1,
+  }));
+  const quoteTime = Date.now();
+  const monthlyQuote = bloomWebsiteCheckoutQuote({
+    billingPeriod: "monthly", billing: refreshedWebsite.billing, nowMs: quoteTime,
+  });
+  const annualQuote = bloomWebsiteCheckoutQuote({
+    billingPeriod: "annual", billing: refreshedWebsite.billing, nowMs: quoteTime,
+    isolatedTestOverride: introTestOverride,
+  });
 
   const resolvedLaunchSteps = launchSteps.map((step) => ({
     ...step,
@@ -408,10 +432,15 @@ export default async function WebsiteLaunchPage({
       </section>
 
       {billingResult === "activated" && (
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-sm font-bold text-emerald-800">
-          BloomWebsites Standard is active. If every other launch step is ready,
-          you can publish your website now.
-        </div>
+        bloomWebsiteSubscriptionHasAccess(refreshedWebsite.billing?.status) ? (
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-sm font-bold text-emerald-800">
+            BloomWebsites Standard is active. Publishing still requires all launch checks and availability.
+          </div>
+        ) : (
+          <div role="status" className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-sm font-bold text-amber-800">
+            Your subscription has not been confirmed yet. Refresh this page before trying to pay again.
+          </div>
+        )
       )}
 
       {billingResult === "canceled" && (
@@ -424,8 +453,13 @@ export default async function WebsiteLaunchPage({
       <BloomWebsiteBillingCard
         activationsPaused={areNewBloomWebsiteActivationsPaused()}
         websiteId={refreshedWebsite._id.toString()}
+        monthlyQuote={monthlyQuote}
+        annualQuote={annualQuote}
         billing={{
           status: refreshedWebsite.billing?.status || "",
+          hasSubscription: Boolean(refreshedWebsite.billing?.subscriptionId),
+          introOfferUsed: Boolean(refreshedWebsite.billing?.introOfferRedeemedAt &&
+            refreshedWebsite.billing?.introOfferSubscriptionId === refreshedWebsite.billing?.subscriptionId),
           billingPeriod:
             refreshedWebsite.billing?.billingPeriod || null,
           cancelAtPeriodEnd: Boolean(
@@ -493,7 +527,9 @@ export default async function WebsiteLaunchPage({
             </div>
           </div>
 
-          {!(areNewBloomWebsiteActivationsPaused() && refreshedWebsite.status === "preview") && <BloomWebsiteLaunchActions
+          {refreshedWebsite.status === "paused" && !hasPublishedHistory(refreshedWebsite.publishedAt) ? (
+            <p className="max-w-xs text-sm font-medium text-amber-800" role="status">Bloom cannot confirm this website was previously published. Contact support before resuming.</p>
+          ) : !(areNewBloomWebsiteActivationsPaused() && refreshedWebsite.status === "preview") && <BloomWebsiteLaunchActions
             websiteId={refreshedWebsite._id.toString()}
             status={refreshedWebsite.status}
             readyToPublish={readiness.readyToPublish}

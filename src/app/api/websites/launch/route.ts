@@ -1,5 +1,6 @@
 import { areNewBloomWebsiteActivationsPaused, WEBSITE_ACTIVATION_PAUSED_MESSAGE } from "@/lib/prelaunchHold";
 import authOptions from "@/lib/auth";
+import { DOMAIN_OPERATION_MESSAGE, hasPublishedHistory, domainEvidenceFilter, buildLaunchCommitFilter } from "@/lib/bloom-websites/launchSafetyPolicy";
 import { getBloomWebsiteLaunchReadiness } from "@/lib/bloom-websites/getBloomWebsiteLaunchReadiness";
 import { getBloomWebsiteVercelStatus } from "@/lib/bloom-websites/vercel-domain-provisioning";
 import { connectToDB } from "@/lib/mongoose";
@@ -85,7 +86,7 @@ export async function POST(request: Request) {
       _id: websiteId,
       shop: auth.shopId,
     }).select(
-      "_id status publishedAt pauseReason customDomain domainVerified domainRoutingReady",
+      "_id status publishedAt pauseReason customDomain domainVerified domainVerificationToken domainRoutingReady domainRevision domainOperationId",
     );
 
     if (!website) {
@@ -174,6 +175,15 @@ export async function POST(request: Request) {
       );
     }
 
+    // A paused record with no publication history is not a previously launched site.
+    // It must never bypass the first-publication hold through the resume path.
+    if (body.action === "resume" && !hasPublishedHistory(website.publishedAt)) {
+      return NextResponse.json(
+        { error: "Bloom cannot confirm this website was previously published. Contact support before resuming.", code: "WEBSITE_PUBLISH_HISTORY_MISSING" },
+        { status: 409, headers: { "Cache-Control": "no-store" } },
+      );
+    }
+
     if (auth.isSuspended) {
       return NextResponse.json(
         {
@@ -196,7 +206,12 @@ export async function POST(request: Request) {
         ? website.customDomain.trim().toLowerCase()
         : "";
 
-    if (!customDomain || website.domainVerified !== true) {
+    if (website.domainOperationId) {
+      return NextResponse.json({ error: DOMAIN_OPERATION_MESSAGE }, { status: 409 });
+    }
+    const revision = website.domainRevision ?? null;
+    const verificationToken = website.domainVerificationToken || "";
+    if (!customDomain || !verificationToken || website.domainVerified !== true) {
       return NextResponse.json(
         {
           error:
@@ -205,6 +220,11 @@ export async function POST(request: Request) {
         { status: 409 },
       );
     }
+
+    const evidence = domainEvidenceFilter({
+      websiteId: website._id.toString(), shopId: auth.shopId, customDomain, verificationToken, revision,
+    });
+    const routingFilter = { ...evidence, status: expectedStatus, domainVerified: true };
 
     let liveRoutingStatus;
 
@@ -217,10 +237,7 @@ export async function POST(request: Request) {
       );
 
       await BloomWebsite.updateOne(
-        {
-          _id: website._id,
-          shop: auth.shopId,
-        },
+        routingFilter,
         {
           $set: {
             domainRoutingReady: false,
@@ -245,10 +262,7 @@ export async function POST(request: Request) {
       !liveRoutingStatus.routingReady
     ) {
       await BloomWebsite.updateOne(
-        {
-          _id: website._id,
-          shop: auth.shopId,
-        },
+        routingFilter,
         {
           $set: {
             domainRoutingReady: false,
@@ -269,12 +283,8 @@ export async function POST(request: Request) {
 
     const routingVerifiedAt = new Date();
 
-    await BloomWebsite.updateOne(
-      {
-        _id: website._id,
-        shop: auth.shopId,
-        customDomain,
-      },
+    const routingSaved = await BloomWebsite.updateOne(
+      routingFilter,
       {
         $set: {
           domainRoutingReady: true,
@@ -282,6 +292,10 @@ export async function POST(request: Request) {
         },
       },
     );
+
+    if (routingSaved.matchedCount !== 1) {
+      return NextResponse.json({ error: "The website or domain changed during verification. Refresh and try again." }, { status: 409 });
+    }
 
     /*
      * Never trust readiness calculated in the browser or
@@ -315,6 +329,19 @@ export async function POST(request: Request) {
       );
     }
 
+    // Recheck the global hold and require the exact saved domain/routing,
+    // subscription, Stripe selection and lifecycle state at the final write.
+    if (body.action === "publish" && areNewBloomWebsiteActivationsPaused()) {
+      return NextResponse.json({ error: WEBSITE_ACTIVATION_PAUSED_MESSAGE, code: "WEBSITE_ACTIVATION_PAUSED" }, { status: 403 });
+    }
+    const commitFilter = buildLaunchCommitFilter({
+      websiteId: website._id.toString(), shopId: auth.shopId, action: body.action,
+      publishedAt: website.publishedAt, customDomain, verificationToken, routingVerifiedAt, revision,
+    });
+    if (!commitFilter) {
+      return NextResponse.json({ error: "The website no longer meets launch requirements." }, { status: 409 });
+    }
+
     const now = new Date();
 
     const update =
@@ -334,11 +361,7 @@ export async function POST(request: Request) {
           };
 
     const liveWebsite = await BloomWebsite.findOneAndUpdate(
-      {
-        _id: website._id,
-        shop: auth.shopId,
-        status: expectedStatus,
-      },
+      commitFilter,
       update,
       {
         new: true,

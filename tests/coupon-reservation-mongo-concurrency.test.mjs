@@ -19,12 +19,18 @@ import mongoose, { Types } from 'mongoose';
 import CouponModel from '../src/models/BloomWebsiteCoupon.ts';
 import AttemptModel from '../src/models/BloomWebsiteCheckoutAttempt.ts';
 import OrderModel from '../src/models/BloomWebsiteOrder.ts';
+import WebsiteModel from '../src/models/BloomWebsite.ts';
+import { buildLaunchCommitFilter, domainEvidenceFilter, buildDomainOperationClaim, claimedDomainFilter, finishDomainOperation } from '../src/lib/bloom-websites/launchSafetyPolicy.ts';
+import RecoveryRunModel from '../src/models/RecoveryJobRun.ts';
+import { buildRunStart, buildRunFinish } from '../src/lib/bloom-websites/operations/recoveryJobHealthPolicy.ts';
 import { buildQueueWrite, buildDispatchClaim, buildDispatchFinish, buildStaleDispatchWrite, STALE_DISPATCH_MS } from '../src/lib/bloom-websites/orders/postPaymentDispatchPolicy.ts';
 import { buildOperationPipeline, ATTENTION_AGE_MS } from '../src/lib/bloom-websites/operations/commerceOperationsPolicy.ts';
 import { captureCouponTerms, buildCouponReservationWrite, buildCouponEditFilter } from '../src/lib/bloom-websites/coupons/evaluateCoupon.ts';
 import { buildCheckoutPaymentClaim } from '../src/lib/bloom-websites/payments/buildCheckoutPaymentClaim.ts';
 import { buildRecoveredStripeReferenceWrite, legacyUnresolvedCheckoutFilter } from '../src/lib/bloom-websites/payments/paymentRecoveryPolicy.ts';
 import { buildCouponPaymentSnapshot } from '../src/lib/bloom-websites/coupons/buildCouponPaymentSnapshot.ts';
+import { billingSnapshotFilter, clearPendingCheckout } from '../src/lib/bloom-websites/billing/subscriptionActivationPolicy.ts';
+import { bloomWebsiteCheckoutQuote, BLOOM_WEBSITE_INTRO_START_MS, BLOOM_WEBSITE_INTRO_QUOTE_ID } from '../src/lib/bloom-websites/billing/plans.ts';
 
 const optedIn = process.env.BLOOM_RUN_COUPON_MONGO_TESTS === '1' || Boolean(process.env.COUPON_TEST_MONGODB_URI?.trim());
 const uri = (process.env.COUPON_TEST_MONGODB_URI || process.env.MONGODB_URI || '').trim();
@@ -252,6 +258,153 @@ test('real MongoDB: capacity, coupon edits, retries, recovery and same-attempt p
       assert.equal(result.coupons.rows.find(row=>row.reservations.attemptId==='ops_wrong_owner').linkedCheckout.length,0);
       assert.equal(await inventory.countDocuments({status:'active'}),3);
       assert.equal((await delivery.findOne({orderNumber:'ops_review'})).postPaymentDispatch[0].state,'review');
+    });
+    await t.test('recovery run telemetry preserves independent invocations and a terminal outcome',async()=>{
+      const collection='recovery_runs_'+token;
+      await connection.db.createCollection(collection);created.push(collection);
+      const Runs=connection.model('RecoveryRunRace',RecoveryRunModel.schema,collection);
+      const older=String(new Types.ObjectId()), newer=String(new Types.ObjectId()), now=new Date();
+      for(const [id,at] of [[older,new Date(now.getTime()-1000)],[newer,now]]){
+        const w=buildRunStart(id,'commerce_recovery',at);
+        assert.equal((await Runs.updateOne(w.filter,w.update,{upsert:true,runValidators:true})).upsertedCount,1);
+      }
+      const newerFinish=buildRunFinish(newer,'commerce_recovery',new Date(now.getTime()+1000),{status:'completed',code:'',metrics:[{key:'paymentChecks',value:1},{key:'privatePayload',value:9}]});
+      assert.equal((await Runs.updateOne(newerFinish.filter,newerFinish.update,{runValidators:true})).modifiedCount,1);
+      const oldFinish=buildRunFinish(older,'commerce_recovery',new Date(now.getTime()+2000),{status:'attention',code:'',metrics:[]});
+      assert.equal((await Runs.updateOne(oldFinish.filter,oldFinish.update,{runValidators:true})).modifiedCount,1);
+      const competing=buildRunFinish(newer,'commerce_recovery',new Date(now.getTime()+3000),{status:'failed',code:'RUN_FAILED',metrics:[]});
+      assert.equal((await Runs.updateOne(competing.filter,competing.update,{runValidators:true})).modifiedCount,0);
+      const saved=await Runs.find({job:'commerce_recovery'}).sort({startedAt:-1,_id:-1}).lean();
+      assert.equal(String(saved[0]._id),newer);
+      assert.equal(saved[0].status,'completed');
+      assert.deepEqual(saved[0].metrics,[{key:'paymentChecks',value:1}]);
+      assert.equal(saved[1].status,'attention');
+      const pending=String(new Types.ObjectId()), w=buildRunStart(pending,'webhook_retry',now);
+      await Runs.updateOne(w.filter,w.update,{upsert:true,runValidators:true});
+      const wrong=buildRunFinish(pending,'commerce_recovery',now,{status:'completed',code:'',metrics:[]});
+      assert.equal((await Runs.updateOne(wrong.filter,wrong.update,{runValidators:true})).modifiedCount,0);
+      assert.equal((await Runs.findById(pending).lean()).status,'running');
+    });
+    await t.test('actual website model refuses stale domain, routing, billing and lifecycle publication writes',async()=>{
+      const collection='launch_races_'+token;
+      await connection.db.createCollection(collection);created.push(collection);
+      const Websites=connection.model('LaunchRace',WebsiteModel.schema,collection);
+      const websiteId=new Types.ObjectId(), now=new Date();
+      const fields={_id:websiteId,shop:scope.shop,customDomain:'scratch.example.com',domainVerificationToken:'old-proof',domainVerified:true,domainRoutingReady:true,domainRoutingVerifiedAt:now,status:'preview',publishedAt:null,paymentSettings:{enabled:true,provider:'stripe'},billing:{status:'active'}};
+      await Websites.collection.insertOne(fields);
+      const input={websiteId:String(websiteId),shopId:String(scope.shop),action:'publish',publishedAt:null,customDomain:fields.customDomain,verificationToken:fields.domainVerificationToken,routingVerifiedAt:now};
+      const filter=buildLaunchCommitFilter(input), live={$set:{status:'live',publishedAt:now}};
+      for(const change of [
+        {customDomain:'new.example.com'},
+        {domainVerificationToken:'new-proof'},
+        {domainVerified:false},
+        {domainRoutingReady:false},
+        {domainRoutingVerifiedAt:new Date(now.getTime()+1000)},
+        {'paymentSettings.provider':'fiserv'},
+        {'paymentSettings.enabled':false},
+        {'billing.status':'canceled'},
+        {status:'paused'},
+      ]){
+        await Websites.updateOne({_id:websiteId},{$set:change});
+        assert.equal((await Websites.updateOne(filter,live)).matchedCount,0);
+        await Websites.collection.replaceOne({_id:websiteId},fields);
+      }
+      const evidence=domainEvidenceFilter(input);
+      await Websites.updateOne({_id:websiteId},{$set:{customDomain:'new.example.com',domainVerificationToken:'new-proof',domainVerified:false}});
+      assert.equal((await Websites.updateOne(evidence,{$set:{domainVerified:true}})).matchedCount,0);
+      await Websites.collection.replaceOne({_id:websiteId},fields);
+      assert.equal((await Websites.updateOne(filter,live)).modifiedCount,1);
+      assert.equal((await Websites.updateOne(filter,live)).matchedCount,0);
+      assert.equal(buildLaunchCommitFilter({...input,action:'resume',publishedAt:null}),null);
+    });
+    await t.test('domain claim serializes publish, detach and attach; stale completion cannot release a newer claim',async()=>{
+      const collection='domain_races_'+token;
+      await connection.db.createCollection(collection);created.push(collection);
+      const Websites=connection.model('DomainRace',WebsiteModel.schema,collection);
+      await Websites.collection.createIndex({customDomain:1},{unique:true,partialFilterExpression:{customDomain:{$type:'string',$gt:''}}});
+      const websiteId=new Types.ObjectId(), otherId=new Types.ObjectId(), now=new Date();
+      const fields={_id:websiteId,shop:scope.shop,customDomain:'original.example.com',domainVerificationToken:'proof',domainVerified:true,domainRoutingReady:true,domainRoutingVerifiedAt:now,status:'preview',publishedAt:null,paymentSettings:{enabled:true,provider:'stripe'},billing:{status:'active'}};
+      const other={_id:otherId,shop:new Types.ObjectId(),customDomain:'',domainVerificationToken:'',status:'preview'};
+      await Websites.collection.insertMany([fields,other]);
+      const snap={websiteId:String(websiteId),shopId:String(scope.shop),customDomain:fields.customDomain,verificationToken:'proof',revision:null};
+      const publish=buildLaunchCommitFilter({...snap,action:'publish',publishedAt:null,routingVerifiedAt:now});
+      const live={$set:{status:'live',publishedAt:now}};
+      const detach=buildDomainOperationClaim(snap,'detach','remove',now);
+      const attach=buildDomainOperationClaim(snap,'attach','attach',now);
+      const [publishing,removing]=await Promise.all([Websites.updateOne(publish,live),Websites.updateOne(detach.filter,detach.update)]);
+      assert.equal(publishing.matchedCount+removing.matchedCount,1);
+      // Force the detach-first ordering and verify all opposing writes fail.
+      await Websites.collection.replaceOne({_id:websiteId},fields);
+      assert.equal((await Websites.updateOne(detach.filter,detach.update)).matchedCount,1);
+      assert.equal((await Websites.updateOne(publish,live)).matchedCount,0);
+      assert.equal((await Websites.updateOne(attach.filter,attach.update)).matchedCount,0);
+      assert.equal((await Websites.updateOne(domainEvidenceFilter(snap),{$set:{domainRoutingReady:true}})).matchedCount,0);
+      await assert.rejects(Websites.updateOne({_id:otherId},{$set:{customDomain:fields.customDomain}}),e=>e.code===11000);
+      // A successful provider detach can now change the hostname atomically.
+      const owned=claimedDomainFilter(snap,'detach');
+      assert.equal((await Websites.updateOne(owned,finishDomainOperation({customDomain:'replacement.example.com',domainVerificationToken:'new-proof',domainVerified:false}))).matchedCount,1);
+      assert.equal((await Websites.updateOne(owned,finishDomainOperation())).matchedCount,0);
+      assert.equal((await Websites.updateOne({_id:otherId},{$set:{customDomain:fields.customDomain}})).matchedCount,1);
+      // Same hostname/proof after an attach still has a new revision.
+      await Websites.collection.updateOne({_id:otherId},{$set:{customDomain:''}});
+      await Websites.collection.replaceOne({_id:websiteId},fields);
+      assert.equal((await Websites.updateOne(attach.filter,attach.update)).matchedCount,1);
+      assert.equal((await Websites.updateOne(detach.filter,detach.update)).matchedCount,0);
+      assert.equal((await Websites.updateOne(claimedDomainFilter(snap,'attach'),finishDomainOperation({domainRoutingReady:true,domainRoutingVerifiedAt:now}))).matchedCount,1);
+      assert.equal((await Websites.updateOne(publish,live)).matchedCount,0);
+      assert.equal((await Websites.updateOne(domainEvidenceFilter(snap),{$set:{domainRoutingReady:false}})).matchedCount,0);
+      const fresh={...snap,revision:'attach'};
+      const nextClaim=buildDomainOperationClaim(fresh,'next','replace',now);
+      assert.equal((await Websites.updateOne(nextClaim.filter,nextClaim.update)).matchedCount,1);
+      assert.equal((await Websites.updateOne(claimedDomainFilter(snap,'attach'),finishDomainOperation())).matchedCount,0);
+      assert.equal((await Websites.findById(websiteId).lean()).domainOperationId,'next');
+    });
+    await t.test('subscription checkout claim and stale sync use atomic compare-and-set', async () => {
+      const collection='subscription_races_'+token;
+      await connection.db.createCollection(collection); created.push(collection);
+      const Websites=connection.model('SubscriptionRace',WebsiteModel.schema,collection);
+      const _id=new Types.ObjectId(), shop=new Types.ObjectId();
+      // Insert a legacy document with none of the newly introduced fields.
+      await Websites.collection.insertOne({_id,shop,status:'preview',billing:{customerId:'cus_test',subscriptionId:'',status:''}});
+      const scope={_id,shop};
+      const old=await Websites.findOne(scope).lean();
+      const claim=attempt=>Websites.updateOne({...scope,...billingSnapshotFilter(old.billing)},{$set:{
+        'billing.pendingCheckoutId':attempt,'billing.pendingCheckoutSessionId':'',
+        'billing.pendingCheckoutPeriod':'annual','billing.pendingCheckoutAt':new Date(),
+        'billing.pendingCheckoutQuoteId':BLOOM_WEBSITE_INTRO_QUOTE_ID,
+      }});
+      const results=await Promise.all(Array.from({length:12},(_,i)=>claim('attempt_'+i)));
+      assert.equal(results.reduce((sum,r)=>sum+r.matchedCount,0),1);
+      const claimed=await Websites.findOne(scope).lean();
+      assert.ok(claimed.billing.pendingCheckoutId);
+      const winner=claimed.billing.pendingCheckoutId;
+      assert.equal((await Websites.updateOne({...scope,'billing.pendingCheckoutId':winner},{$set:{'billing.pendingCheckoutSessionId':'cs_test'}})).matchedCount,1);
+      // A sync snapshot captured before the session reference was saved cannot overwrite it.
+      assert.equal((await Websites.updateOne({...scope,...billingSnapshotFilter(claimed.billing)},{$set:{'billing.status':'active'}})).matchedCount,0);
+      const latest=await Websites.findOne(scope).lean();
+      const paidAt=new Date();
+      const sync=await Websites.updateOne({...scope,...billingSnapshotFilter(latest.billing)},{$set:{
+        'billing.subscriptionId':'sub_test','billing.status':'active','billing.syncRevision':'rev_1',
+        'billing.startedAt':paidAt,'billing.introOfferRedeemedAt':paidAt,
+        'billing.introOfferUnavailableAt':paidAt,'billing.introOfferSubscriptionId':'sub_test',...clearPendingCheckout,
+      }});
+      assert.equal(sync.matchedCount,1);
+      assert.equal((await Websites.updateOne({...scope,...billingSnapshotFilter(latest.billing)},{$set:{'billing.status':'canceled'}})).matchedCount,0);
+      const final=await Websites.findOne(scope).lean();
+      assert.equal(final.billing.status,'active');
+      assert.equal(final.billing.subscriptionId,'sub_test');
+      assert.equal(final.billing.pendingCheckoutId,'');
+      assert.equal(final.billing.pendingCheckoutQuoteId,'');
+      assert.ok(final.billing.introOfferRedeemedAt);
+      assert.equal(final.billing.introOfferSubscriptionId,'sub_test');
+      // Cancellation and another incomplete-expired attempt cannot restore the offer.
+      await Websites.updateOne(scope,{$set:{'billing.status':'canceled','billing.syncRevision':'rev_2'}});
+      const canceled=await Websites.findOne(scope).lean();
+      assert.equal(bloomWebsiteCheckoutQuote({billingPeriod:'annual',billing:canceled.billing,nowMs:BLOOM_WEBSITE_INTRO_START_MS}).firstChargeCents,134900);
+      await Websites.updateOne(scope,{$set:{'billing.status':'incomplete_expired','billing.subscriptionId':'sub_replacement','billing.syncRevision':'rev_3'}});
+      const expired=await Websites.findOne(scope).lean();
+      assert.equal(bloomWebsiteCheckoutQuote({billingPeriod:'annual',billing:expired.billing,nowMs:BLOOM_WEBSITE_INTRO_START_MS}).firstChargeCents,134900);
+      assert.equal((await Websites.updateOne({...scope,...billingSnapshotFilter(old.billing)},{$set:{'billing.pendingCheckoutId':'stale_discount'}})).matchedCount,0);
     });
   } finally {
     try {
