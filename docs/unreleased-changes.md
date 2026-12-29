@@ -126,3 +126,23 @@ See `docs/launch-readiness-20261217.md` for the condensed December 21 target and
   and use the same FAQ content for rendering and structured FAQ data.
 - Local typecheck, build and desktop/mobile visual review remain pending;
   see docs/public-launch-marketing-20261228.md.
+
+## 2026-12-29 — Final outbound connection security checkpoint
+
+- Resolve and pin every initial/retry webhook, POS connection test and export
+  to a validated address; reject unsafe and mixed DNS answers, bound DNS and
+  HTTP request time, and prohibit webhook redirects. Preserve original HTTPS
+  and FTPS certificate identity, signed payloads, and retry bookkeeping.
+- Keep existing FTP, FTPS and SFTP protocols; explicitly require FTP passive
+  transfers to stay with the control peer. Supplied local HTTP/private-host
+  testing is limited to explicit local development, never deployed previews.
+- Extend the security script and add transport mocks and a local HTTP redirect
+  regression. Scratch checks: 24 security and 239 dependency-free tests
+  passed. Full local build/typecheck and designated POS mailbox test pending.
+- No payment, activation, marketing or production configuration changes.
+  Retain the launch hold and storefront coupon flag until release approval.
+  Password recovery monitoring, commercial hosting eligibility, scheduled
+  job evidence and first-florist verification remain on the release checklist.
+
+See `docs/outbound-connection-security-20261229.md` for compatibility notes,
+test steps and remaining transport limitations.

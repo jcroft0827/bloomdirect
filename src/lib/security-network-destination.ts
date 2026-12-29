@@ -1,5 +1,8 @@
 import { lookup } from "node:dns/promises";
 import net from "node:net";
+import http from "node:http";
+import https from "node:https";
+import tls from "node:tls";
 
 function parseIpv4(address: string) {
   const parts = address.split(".");
@@ -80,6 +83,7 @@ function ipv6InCidr(address: string, base: string, prefix: number) {
 }
 
 export function isBlockedNetworkAddress(address: string) {
+  if (address.includes("%")) return true;
   const family = net.isIP(address);
 
   if (family === 4) {
@@ -92,6 +96,7 @@ export function isBlockedNetworkAddress(address: string) {
       ["172.16.0.0", 12],
       ["192.0.0.0", 24],
       ["192.0.2.0", 24],
+      ["192.88.99.0", 24],
       ["192.168.0.0", 16],
       ["198.18.0.0", 15],
       ["198.51.100.0", 24],
@@ -104,96 +109,209 @@ export function isBlockedNetworkAddress(address: string) {
   }
 
   if (family === 6) {
+    // Only global unicast, excluding reserved/transition/documentation space.
+    // This also excludes IPv4-mapped, NAT64, site-local and link-local addresses.
     return (
-      ipv6InCidr(address, "::", 128) ||
-      ipv6InCidr(address, "::1", 128) ||
-      ipv6InCidr(address, "fc00::", 7) ||
-      ipv6InCidr(address, "fe80::", 10) ||
-      ipv6InCidr(address, "ff00::", 8) ||
+      !ipv6InCidr(address, "2000::", 3) ||
+      ipv6InCidr(address, "2001::", 23) ||
       ipv6InCidr(address, "2001:db8::", 32) ||
-      ipv6InCidr(address, "::ffff:0:0", 96)
+      ipv6InCidr(address, "2002::", 16) ||
+      ipv6InCidr(address, "3fff::", 20)
     );
   }
 
   return true;
 }
 
-export async function assertSafeOutboundHostname(
+type ResolvedAddress = { address: string; family: number };
+
+type ResolveOptions = {
+  label?: string;
+  allowPrivateInDevelopment?: boolean;
+  timeoutMs?: number;
+  // Internal dependency injection for deterministic tests; never request data.
+  lookupHost?: (hostname: string) => Promise<ResolvedAddress[]>;
+};
+
+export type SafeOutboundDestination = {
+  hostname: string;
+  address: string;
+  family: number;
+};
+
+export function isLocalNetworkDevelopment(env: NodeJS.ProcessEnv = process.env) {
+  return env.NODE_ENV === "development" &&
+    (!env.VERCEL_ENV || env.VERCEL_ENV === "development");
+}
+
+function normalizeOutboundHostname(hostname: string): string {
+  let host = hostname.trim().toLowerCase().replace(/\.$/, "");
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  if (!host.includes("%") && net.isIP(host)) return host;
+  if (!host || host.length > 253 ||
+      !host.split(".").every(part => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) {
+    throw new Error("Destination host is invalid.");
+  }
+  return host;
+}
+
+/**
+ * Resolve ONCE for this connection, reject all unsafe answers (including
+ * mixed public/private results), and return the exact numeric address to dial.
+ * A separate save-time validation is never treated as connection authorization.
+ */
+export async function resolveSafeOutboundDestination(
   hostname: string,
-  options: {
-    label?: string;
-    allowPrivateInDevelopment?: boolean;
-  } = {},
-) {
+  options: ResolveOptions = {},
+): Promise<SafeOutboundDestination> {
   const label = options.label || "Destination";
-  const normalizedHost = hostname.toLowerCase().replace(/\.$/, "");
+  const host = normalizeOutboundHostname(hostname);
+  const allowPrivate = options.allowPrivateInDevelopment === true && isLocalNetworkDevelopment();
+  const family = net.isIP(host);
 
-  if (!normalizedHost) {
-    throw new Error(`${label} host is required.`);
-  }
-
-  if (
-    options.allowPrivateInDevelopment &&
-    process.env.NODE_ENV !== "production"
-  ) {
-    return;
-  }
-
-  if (
-    normalizedHost === "localhost" ||
-    normalizedHost.endsWith(".localhost") ||
-    normalizedHost.endsWith(".local") ||
-    normalizedHost.endsWith(".internal")
-  ) {
+  if (!allowPrivate && !family &&
+      (!host.includes(".") || /(?:\.localhost|\.local|\.internal|\.home\.arpa|\.onion|\.test|\.invalid|\.example)$/.test(host))) {
     throw new Error(`${label} cannot use a private or local host.`);
   }
 
-  if (net.isIP(normalizedHost)) {
-    if (isBlockedNetworkAddress(normalizedHost)) {
-      throw new Error(`${label} cannot use a private or reserved address.`);
+  let addresses: ResolvedAddress[];
+  if (family) {
+    addresses = [{ address: host, family }];
+  } else {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const resolver = options.lookupHost ?? ((name: string) => lookup(name, { all: true, verbatim: true }));
+      addresses = await Promise.race([
+        resolver(host),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("DNS lookup timed out.")), options.timeoutMs ?? 5000);
+        }),
+      ]);
+    } catch {
+      throw new Error(`${label} host could not be resolved.`);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return;
   }
 
-  const addresses = await lookup(normalizedHost, {
-    all: true,
-    verbatim: true,
-  });
-
-  if (addresses.length === 0) {
-    throw new Error(`${label} host could not be resolved.`);
-  }
-
-  if (addresses.some((entry) => isBlockedNetworkAddress(entry.address))) {
+  if (!addresses.length || addresses.some(entry =>
+    ![4, 6].includes(entry.family) ||
+    entry.address.includes("%") ||
+    net.isIP(entry.address) !== entry.family ||
+    (!allowPrivate && isBlockedNetworkAddress(entry.address)))) {
     throw new Error(`${label} cannot resolve to a private or reserved address.`);
   }
+
+  // Prefer IPv4 for deployment compatibility; still support IPv6-only servers.
+  // No fallback through an unvalidated hostname, even when this address fails.
+  const pinned = addresses.find(entry => entry.family === 4) ?? addresses[0];
+  return { hostname: host, address: pinned.address, family: pinned.family };
 }
 
-export async function assertSafeWebhookUrl(value: string) {
-  let url: URL;
+export async function assertSafeOutboundHostname(hostname: string, options: ResolveOptions = {}) {
+  await resolveSafeOutboundDestination(hostname, options);
+}
 
+function parseWebhookUrl(value: string) {
+  let url: URL;
   try {
     url = new URL(value);
   } catch {
     throw new Error("Webhook URL is invalid.");
   }
-
   if (url.username || url.password) {
     throw new Error("Webhook URL cannot contain embedded credentials.");
   }
-
-  if (process.env.NODE_ENV === "production") {
-    if (url.protocol !== "https:") {
-      throw new Error("Webhook URL must use HTTPS in production.");
-    }
-  } else if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("Webhook URL must use HTTP or HTTPS.");
+  if (url.protocol !== "https:" &&
+      !(isLocalNetworkDevelopment() && url.protocol === "http:")) {
+    throw new Error("Webhook URL must use HTTPS outside local development.");
   }
+  return url;
+}
 
-  await assertSafeOutboundHostname(url.hostname, {
+async function resolveSafeWebhookDestination(value: string, options: ResolveOptions = {}) {
+  const url = parseWebhookUrl(value);
+  const destination = await resolveSafeOutboundDestination(url.hostname, {
+    ...options,
     label: "Webhook",
     allowPrivateInDevelopment: true,
   });
+  return { url, destination };
+}
 
+export async function assertSafeWebhookUrl(value: string) {
+  const { url } = await resolveSafeWebhookDestination(value);
   return url;
+}
+
+/** Preserve the ORIGINAL hostname for TLS SNI and certificate validation
+ * while dialing only the checked numeric address. Never disable TLS validation.
+ */
+export function pinnedTlsOptions(destination: SafeOutboundDestination): tls.ConnectionOptions {
+  return {
+    rejectUnauthorized: true,
+    ...(net.isIP(destination.hostname) ? {} : { servername: destination.hostname }),
+    checkServerIdentity: (_hostname, certificate) =>
+      tls.checkServerIdentity(destination.hostname, certificate),
+  };
+}
+
+/** Single-hop webhook delivery. No redirect following, no second DNS lookup,
+ * no connection pooling or response body buffering, bounded request lifetime.
+ */
+export async function postSafeWebhook(
+  value: string,
+  options: { headers: Record<string, string>; body: string },
+  timeoutMs = 10000,
+  resolveOptions: ResolveOptions = {},
+): Promise<{ ok: boolean; status: number }> {
+  const { url, destination } = await resolveSafeWebhookDestination(value, resolveOptions);
+  const secure = url.protocol === "https:";
+  const headers = Object.fromEntries(
+    Object.entries(options.headers).filter(([key]) =>
+      !["host", "content-length", "connection", "transfer-encoding"].includes(key.toLowerCase())),
+  );
+  const requestOptions: https.RequestOptions = {
+    hostname: destination.address,
+    port: url.port || (secure ? 443 : 80),
+    path: url.pathname + url.search,
+    method: "POST",
+    agent: false,
+    headers: {
+      ...headers,
+      Host: url.host,
+      "Content-Length": Buffer.byteLength(options.body),
+      Connection: "close",
+    },
+    ...(secure ? pinnedTlsOptions(destination) : {}),
+  };
+
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const request = (secure ? https : http).request(requestOptions, response => {
+      const status = response.statusCode ?? 0;
+      // Only a 2xx acknowledges delivery. 3xx is a failure, not permission to
+      // send signed data to a different URL. We don't consume the remote body.
+      if (timer) clearTimeout(timer);
+      resolve({ status, ok: status >= 200 && status < 300 });
+      response.on("error", () => {});
+      response.destroy();
+    });
+    timer = setTimeout(() => {
+      request.destroy(new Error("Webhook request timed out."));
+    }, timeoutMs);
+    request.on("error", error => {
+      if (timer) clearTimeout(timer);
+      reject(error);
+    });
+    try {
+      request.end(options.body);
+    } catch (error) {
+      if (timer) clearTimeout(timer);
+      request.destroy();
+      reject(error);
+    }
+  });
 }

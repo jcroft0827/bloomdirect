@@ -1,7 +1,7 @@
 import { Readable } from "stream";
 import path from "path";
 
-import { assertSafeOutboundHostname } from "@/lib/security-network-destination";
+import { pinnedTlsOptions, resolveSafeOutboundDestination } from "@/lib/security-network-destination";
 
 export type BloomPosTransportProtocol = "ftp" | "ftps" | "sftp";
 
@@ -30,7 +30,7 @@ function errorMessage(error: unknown) {
 }
 
 export async function testPosTransportConnection(config: BloomPosTransportConfig) {
-  await assertSafeOutboundHostname(config.host, {
+  const pinned = await resolveSafeOutboundDestination(config.host, {
     label: "POS server",
     allowPrivateInDevelopment: true,
   });
@@ -42,7 +42,7 @@ export async function testPosTransportConnection(config: BloomPosTransportConfig
 
     try {
       await client.connect({
-        host: config.host,
+        host: pinned.address,
         port: config.port,
         username: config.username,
         password: config.password,
@@ -74,12 +74,12 @@ export async function testPosTransportConnection(config: BloomPosTransportConfig
   }
 
   const { Client } = await import("basic-ftp");
-  const client = new Client(8000);
+  const client = new Client(8000, { allowSeparateTransferHost: false });
   client.ftp.verbose = false;
 
   try {
     await client.access({
-      host: config.host,
+      host: pinned.address,
       port: config.port,
       user: config.username,
       password: config.password,
@@ -91,9 +91,7 @@ export async function testPosTransportConnection(config: BloomPosTransportConfig
           : false,
       secureOptions:
         config.protocol === "ftps"
-          ? {
-              rejectUnauthorized: true,
-            }
+          ? pinnedTlsOptions(pinned)
           : undefined,
     });
 
@@ -121,7 +119,7 @@ export async function sendPosPayload({
 }) {
   const destination = remotePath(config.folder, filename);
 
-  await assertSafeOutboundHostname(config.host, {
+  const pinned = await resolveSafeOutboundDestination(config.host, {
     label: "POS server",
     allowPrivateInDevelopment: true,
   });
@@ -133,7 +131,7 @@ export async function sendPosPayload({
 
     try {
       await client.connect({
-        host: config.host,
+        host: pinned.address,
         port: config.port,
         username: config.username,
         password: config.password,
@@ -158,12 +156,12 @@ export async function sendPosPayload({
   }
 
   const { Client } = await import("basic-ftp");
-  const client = new Client(8000);
+  const client = new Client(8000, { allowSeparateTransferHost: false });
   client.ftp.verbose = false;
 
   try {
     await client.access({
-      host: config.host,
+      host: pinned.address,
       port: config.port,
       user: config.username,
       password: config.password,
@@ -175,9 +173,7 @@ export async function sendPosPayload({
           : false,
       secureOptions:
         config.protocol === "ftps"
-          ? {
-              rejectUnauthorized: true,
-            }
+          ? pinnedTlsOptions(pinned)
           : undefined,
     });
 

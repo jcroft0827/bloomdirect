@@ -6,30 +6,11 @@ import { summarizeWebhookRun } from "@/lib/bloom-websites/operations/recoveryJob
 import { connectToDB } from "@/lib/mongoose";
 import { getNextRetryTime } from "@/lib/webhook-retry";
 import Shop from "@/models/Shop";
-import { assertSafeWebhookUrl } from "@/lib/security-network-destination";
+import { postSafeWebhook } from "@/lib/security-network-destination";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
-
-
-async function postWithTimeout(
-  url: string,
-  options: RequestInit,
-  timeoutMs = 10000,
-) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    return await fetch(url, {
-      ...options,
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timeout);
-  }
-}
 
 export async function GET(req: Request) {
   const cronSecret =
@@ -135,12 +116,9 @@ async function retryWebhooks() {
         continue;
       }
 
-      await assertSafeWebhookUrl(claimedLog.url);
-
-      const res = await postWithTimeout(
+      const res = await postSafeWebhook(
         claimedLog.url,
         {
-          method: "POST",
           headers: {
             "Content-Type": "application/json",
             "X-Webhook-Signature": claimedLog.signature,

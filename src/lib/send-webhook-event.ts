@@ -7,25 +7,7 @@ import { getNextRetryTime } from "./webhook-retry";
 import Shop from "@/models/Shop";
 import crypto from "crypto";
 import { decryptWebhookSecret } from "./webhook-secret";
-import { assertSafeWebhookUrl } from "./security-network-destination";
-
-async function postWithTimeout(
-  url: string,
-  options: RequestInit,
-  timeoutMs = 10000,
-) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    return await fetch(url, {
-      ...options,
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timeout);
-  }
-}
+import { postSafeWebhook } from "./security-network-destination";
 
 export async function sendWebhookEvent({
   event,
@@ -106,14 +88,10 @@ export async function sendWebhookEvent({
       log.signature = signature;
 
       try {
-        // Re-validate immediately before each delivery so a hostname that was
-        // safe when saved cannot later be rebound to a private/internal address.
-        await assertSafeWebhookUrl(hook.url);
-
-        const res = await postWithTimeout(
+        // Resolve and pin the public destination at delivery time.
+        const res = await postSafeWebhook(
           hook.url,
           {
-            method: "POST",
             headers: {
               "Content-Type": "application/json",
               "X-Webhook-Signature": signature,

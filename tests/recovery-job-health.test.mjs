@@ -132,7 +132,7 @@ test('both endpoints monitor only after existing bearer authorization, keep sche
  assert.ok(commerce.indexOf('if (!isAuthorized(request))')<commerce.indexOf('await monitorRecoveryJob('));
  assert.ok(webhook.indexOf('if (!cronSecret || authHeader !==')<webhook.indexOf('await monitorRecoveryJob('));
  assert.match(commerce,/passes: 3, batchSize: 25/);
- assert.match(webhook,/await assertSafeWebhookUrl\(claimedLog.url\)/);
+ assert.match(webhook,/await postSafeWebhook\(\s*claimedLog.url,/);
  assert.match(webhook,/attempts: \{ \$lt: 6 \}/);
  assert.match(webhook,/\.limit\(50\)/);
  assert.match(webhook,/counts\.dueRemaining = await WebhookLog.countDocuments/);
